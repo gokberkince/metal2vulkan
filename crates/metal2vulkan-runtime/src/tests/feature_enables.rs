@@ -7,12 +7,12 @@
 use super::floor::{at_the_floor, table};
 use crate::floor::{
     creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
-    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, LEVEL_ELEMENTS, SAMPLER_ARRAYS,
-    SAMPLER_ELEMENTS, TEXTURES,
+    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, LEVEL_ELEMENTS, SAMPLER_DESCRIPTORS,
+    TEXTURES,
 };
 use ash::vk;
 use metal2vulkan::device::{
-    Device, DeviceDescription, DevicePolicy, DeviceProfile, EnableSet, VkExtension, VkFeature,
+    Device, DeviceDescription, DeviceProfile, EnableSet, VkExtension, VkFeature,
     KERNEL_BUFFER_BINDINGS,
 };
 use serde_json::Value;
@@ -196,15 +196,13 @@ fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     }
     device.extensions = creation_extensions().map(CStr::to_owned).collect();
     let descriptors = &mut device.vulkan12;
-    descriptors.max_per_stage_descriptor_update_after_bind_sampled_images = 3 * TEXTURES;
-    descriptors.max_descriptor_set_update_after_bind_sampled_images = 3 * TEXTURES;
-    // The sampled array with its second elements, and the storage array with its level elements.
+    // The sampled array with its second elements and the uniform texel buffers, and the storage
+    // array with its level elements and the storage texel buffers.
     let images = 3 * TEXTURES + 2 * TEXTURES + LEVEL_ELEMENTS;
     // The fragment stage's attachments, or the compute stage's kernel storage buffers.
     descriptors.max_per_stage_update_after_bind_resources =
         images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
-    descriptors.max_update_after_bind_descriptors_in_all_pools =
-        images + SAMPLER_ARRAYS * SAMPLER_ELEMENTS;
+    descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(capabilities.feedback_loop, "the attachment reads' room");
     assert_eq!(shader_enables(&capabilities), enable_set());
@@ -389,7 +387,7 @@ fn read_but_withheld(
         .map_err(|error| {
             format!("{name}: the translator's description refuses creation's enables: {error}")
         })?;
-    let base = Device::from_queries(created.clone(), DevicePolicy::default())
+    let base = Device::from_queries(created.clone())
         .map_err(|error| format!("{name}: no translator for creation's enables: {error}"))?;
     let base = facts(base.profile());
     for &feature in VkFeature::ALL {
@@ -405,7 +403,7 @@ fn read_but_withheld(
         else {
             continue;
         };
-        let Ok(device) = Device::from_queries(with, DevicePolicy::default()) else {
+        let Ok(device) = Device::from_queries(with) else {
             continue;
         };
         if facts(device.profile()) != base {

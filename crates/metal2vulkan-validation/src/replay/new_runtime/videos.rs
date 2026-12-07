@@ -22,8 +22,8 @@
 //! the driver's own pitch (the runtime's guide, the surfaces' handles), and its tests make the
 //! Windows surface at those multiples.
 //! The planes ask shader read and write, the usage the stream's textures over them ask; a device
-//! whose image in place lacks storage (`rt::Gap::SurfaceUsage`) gets planes of shader read alone,
-//! counted.
+//! whose image in place lacks storage makes the surface in the copy form
+//! (`rt::SurfaceCopy::Usage`).
 //!
 //! The pixel formats played so are the two-plane 4:2:0 ones, 8-bit (`420v`, `420f`: R8 and RG8
 //! planes) and 10-bit in 16 (`x420`, `xf20`: R16 and RG16), the chroma plane half the luma's
@@ -120,8 +120,9 @@ impl VideoHandle {
 /// A buffer's surface.
 struct Video {
     surface: rt::Surface,
-    /// The handle the other API would import, kept open while the surface lives.
-    _export: rt::SurfaceExport,
+    /// The handle the other API would import, kept open while the surface lives, and the form
+    /// the surface took.
+    export: rt::SurfaceExport,
 }
 
 /// The play's video surfaces.
@@ -139,13 +140,11 @@ struct Counts {
     /// Surfaces made in place, and in the copy form by its reason.
     in_place: u64,
     copied: HashMap<String, u64>,
-    /// Surfaces whose planes lost shader write (`rt::Gap::SurfaceUsage`).
-    read_only: u64,
     /// Textures made as views of a plane.
     textures: u64,
-    /// Acquires, one a picture landed in a surface, and pictures landed in a buffer before its
-    /// first texture, with no surface to acquire.
-    acquires: u64,
+    /// Pictures landed in a surface, each marked by `rt::Surface::external_writes_done`, and
+    /// pictures landed in a buffer before its first texture, with no surface to mark.
+    writes_done: u64,
     before_surface: u64,
     /// Buffers played as any surface's pages: their first texture read no facts or another
     /// pixel format.
@@ -153,6 +152,21 @@ struct Counts {
 }
 
 impl Videos {
+    /// The textures of the runtime's the video surfaces hold, their planes, which the stream's
+    /// textures over them are views of.
+    pub(super) fn held(&self) -> u64 {
+        let planes = self.made.values().map(|video| video.surface.planes().len());
+        planes.sum::<usize>() as u64
+    }
+
+    /// The buffers of the runtime's the video surfaces hold: in the copy form, each surface's
+    /// buffer over its exported block, which its planes are textures over.
+    pub(super) fn held_buffers(&self) -> u64 {
+        let copied = (self.made.values())
+            .filter(|video| matches!(video.export.form, rt::SurfaceForm::Copy(_)));
+        copied.count() as u64
+    }
+
     pub(super) fn new(handle: VideoHandle) -> Videos {
         Videos {
             handle,
@@ -186,7 +200,7 @@ impl Videos {
             ("video_surfaces_in_place", c.in_place),
             ("video_surfaces_copied", c.copied.values().sum()),
             ("video_surface_textures", c.textures),
-            ("video_surface_acquires", c.acquires),
+            ("video_surface_writes_done", c.writes_done),
             ("video_pictures_before_surface", c.before_surface),
             ("video_buffers_otherwise", c.otherwise),
         ]
@@ -201,9 +215,8 @@ impl Videos {
         copied.sort();
         format!(
             "video surfaces through the surface call ({}): {} in place, {} in the copy form ({}), \
-             {} with planes of shader read alone; {} textures over their planes, {} acquires, {} \
-             pictures landed before a buffer's first texture; {} buffers played as any surface's \
-             pages",
+             {} textures over their planes, {} writes marked done, {} pictures landed before a \
+             buffer's first texture; {} buffers played as any surface's pages",
             self.handle.name(),
             c.in_place,
             c.copied.values().sum::<u64>(),
@@ -212,9 +225,8 @@ impl Videos {
             } else {
                 copied.join(", ")
             },
-            c.read_only,
             c.textures,
-            c.acquires,
+            c.writes_done,
             c.before_surface,
             c.otherwise,
         )
@@ -297,15 +309,8 @@ impl NewRuntime {
             };
             self.device.new_exported_surface(&spec)
         };
-        let read = rt::TextureUsage::SHADER_READ;
-        let made = match make(read | rt::TextureUsage::SHADER_WRITE) {
-            Err(rt::Error::Unsupported(rt::Gap::SurfaceUsage { .. })) => {
-                self.videos.counts.read_only += 1;
-                make(read)
-            }
-            made => made,
-        };
-        let (surface, export) = made.map_err(failed(call))?;
+        let usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
+        let (surface, export) = make(usage).map_err(failed(call))?;
         // The consumer's ready point: the other API writes the surface only once its planes'
         // images moved out of the undefined layout, a move that may discard the memory's bytes.
         surface.wait_until_ready().map_err(failed(call))?;
@@ -323,14 +328,12 @@ impl NewRuntime {
                     .or_default() += 1;
             }
         }
-        Ok(Some(Video {
-            surface,
-            _export: export,
-        }))
+        Ok(Some(Video { surface, export }))
     }
 
-    /// `m2v.externalWriteDone` on video surface pages `call.receiver`: a picture landed, the
-    /// surface's acquire; none where the buffer has no texture yet, counted.
+    /// `m2v.externalWriteDone` on video surface pages `call.receiver`: a picture landed, which
+    /// the surface's `external_writes_done` marks; none where the buffer has no texture yet,
+    /// counted.
     pub(super) fn video_picture(
         &mut self,
         call: &Call,
@@ -340,7 +343,7 @@ impl NewRuntime {
             return Ok(None);
         };
         video.surface.external_writes_done().map_err(failed(call))?;
-        self.videos.counts.acquires += 1;
+        self.videos.counts.writes_done += 1;
         self.exported.handed();
         Ok(None)
     }

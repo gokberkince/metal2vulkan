@@ -6,7 +6,7 @@
 //! process, never in the process that holds the Vulkan device. [`compile_compute`],
 //! [`compile_compute_request`], and [`compile_render_request`] run one child per pipeline
 //! through [`super::run_json`], so the 20-second
-//! deadline (input preparation through decoding the artifact), the 500-MiB process-group RSS
+//! deadline (input preparation through decoding the artifact), the 500-MiB process-group memory
 //! limit, and the process-group kill apply to the compile.
 //!
 //! The recipe (`docs/HOWTO.md` section 5), step by step:
@@ -16,13 +16,14 @@
 //!    they link, each a [`RowSource`]: its bitcode, or AIR text (a public row that retains none, a
 //!    generated companion) the child assembles with `llvm-as` under its own deadline; the
 //!    [`PipelineRequest`] (kind, entries, function constants, linked functions); and the device's
-//!    `DeviceDescription` and `DevicePolicy` ([`WorkerDevice`]), from which the child rebuilds the
-//!    parent's `Device`. The parent writes it to the file that becomes the child's stdin.
+//!    `DeviceDescription` ([`WorkerDevice`]), from which the child rebuilds the parent's
+//!    `Device`. The parent writes it to the file that becomes the child's stdin.
 //! 2. The child ([`serve_if_requested`]) refuses to serve without the counting allocator, sets its
 //!    500-MiB budget, and compiles through the public API ([`compile_pipeline`]:
 //!    `Device::compile_compute_pipeline` or `Device::compile_render_pipeline`) under a `Budget`
 //!    with the 20-s deadline.
-//! 3. The parent polls the group (deadline, RSS) and kills it on any breach ([`super::run_json`]).
+//! 3. The parent polls the group (deadline, memory) and kills it on any breach
+//!    ([`super::run_json`]).
 //! 4. The child writes the pipeline's cache artifact bytes (`PipelineArtifact::to_bytes`) to the
 //!    file the parent names in [`ARTIFACT_FILE`], a chunk at a time (`PipelineArtifact::write_to`),
 //!    so reporting holds little beside the pipeline: a constant blob the ledger admits is never
@@ -56,7 +57,7 @@ use crate::hash::sha256_bytes;
 use crate::observation::TRANSLATOR_FINGERPRINT;
 use crate::ScratchDir;
 use metal2vulkan::cache::{ArtifactError, PipelineArtifact};
-use metal2vulkan::device::{Device, DeviceDescription, DevicePolicy};
+use metal2vulkan::device::{Device, DeviceDescription};
 use metal2vulkan::error::Error;
 use metal2vulkan::library::FunctionConstantValues;
 use metal2vulkan::pipeline::{ComputePipeline, RenderPipeline};
@@ -109,7 +110,7 @@ impl CompileWorker {
 
     /// This crate's lib test binary, the running one, serving each compile through its fixture
     /// test ([`LIB_TESTS_FIXTURE`]) as a binary serves it: in a child of its own process group,
-    /// under the deadline, the process-group RSS limit and the allocator budget, its scratch
+    /// under the deadline, the process-group memory limit and the allocator budget, its scratch
     /// removed. Any selection that runs the lib's tests holds it, where a `--lib` build builds no
     /// package binary.
     #[cfg(test)]
@@ -167,25 +168,20 @@ const LIB_TESTS_SERVE: &str = "serve";
 #[cfg(test)]
 const LIB_TESTS_STACK: usize = 8 << 20;
 
-/// The device a worker compiles for: the description and policy the child rebuilds it from, and
-/// the parent's `Device` built from exactly that pair, against which the artifact is decoded.
+/// The device a worker compiles for: the description the child rebuilds it from, and the parent's
+/// `Device` built from exactly that description, against which the artifact is decoded.
 #[derive(Clone, Debug)]
 pub struct WorkerDevice {
     description: DeviceDescription,
-    policy: DevicePolicy,
     device: Device,
 }
 
 impl WorkerDevice {
-    /// Derive the `Device` of `description` under `policy` (`Device::from_queries`'s refusals are its own).
-    pub fn new(
-        description: DeviceDescription,
-        policy: DevicePolicy,
-    ) -> Result<WorkerDevice, Error> {
-        let device = Device::from_queries(description.clone(), policy)?;
+    /// Derive the `Device` of `description` (`Device::from_queries`'s refusals are its own).
+    pub fn new(description: DeviceDescription) -> Result<WorkerDevice, Error> {
+        let device = Device::from_queries(description.clone())?;
         Ok(WorkerDevice {
             description,
-            policy,
             device,
         })
     }
@@ -198,11 +194,6 @@ impl WorkerDevice {
     /// The description the child rebuilds the `Device` from.
     pub fn description(&self) -> &DeviceDescription {
         &self.description
-    }
-
-    /// The policy the child rebuilds the `Device` under.
-    pub fn policy(&self) -> &DevicePolicy {
-        &self.policy
     }
 }
 
@@ -224,7 +215,7 @@ pub struct WorkerCompile<P> {
     pub result: Result<P, NotCompiled>,
     /// Peak live heap bytes the compile allocated in the worker (its counting allocator).
     pub allocator_peak: Option<u64>,
-    /// From preparing the input through decoding the artifact, and the group's peak RSS.
+    /// From preparing the input through decoding the artifact, and the group's peak memory.
     pub measured: Measured,
 }
 
@@ -275,7 +266,6 @@ pub fn compile_render_request(
 #[derive(Debug, Serialize, Deserialize)]
 struct CompileInput<'a> {
     description: DeviceDescription,
-    policy: DevicePolicy,
     request: PipelineRequest,
     /// The source of each library the compile takes, in the request's order.
     libraries: Vec<RowSource<'a>>,
@@ -416,7 +406,6 @@ fn compile_input<'a>(
 ) -> CompileInput<'a> {
     CompileInput {
         description: device.description.clone(),
-        policy: device.policy,
         request: request.clone(),
         libraries: libraries.to_vec(),
     }
@@ -553,7 +542,7 @@ fn serve(
             }
         }
     }
-    let device = match Device::from_queries(decoded.description, decoded.policy) {
+    let device = match Device::from_queries(decoded.description) {
         Ok(device) => device,
         Err(error) => return Ok(output(not_compiled(&error), None)),
     };
@@ -623,11 +612,7 @@ mod tests {
     }
 
     fn worker_device(stem: &str) -> WorkerDevice {
-        WorkerDevice::new(
-            crate::engine::load_description(stem).unwrap(),
-            DevicePolicy::default(),
-        )
-        .unwrap()
+        WorkerDevice::new(crate::engine::load_description(stem).unwrap()).unwrap()
     }
 
     /// The worker's compile of `input` from `started`, with the artifact it wrote.
@@ -869,6 +854,7 @@ mod tests {
                 ],
             },
             threads_per_threadgroup: [32, 1, 1],
+            stage_input: None,
         };
         let libraries = [caller.as_slice(), functions.as_slice(), caller.as_slice()];
         let (bytes, digest) = libraries_input(&device, &libraries, request.clone());
@@ -1127,7 +1113,7 @@ mod tests {
         /// Never answer: the deadline stops the worker.
         Stall,
         /// Hold resident memory the counting allocator never sees (as a driver's or a tool's
-        /// would be) past the limit: the process-group RSS watchdog stops the worker.
+        /// would be) past the limit: the process-group memory watchdog stops the worker.
         Resident,
         /// Allocate close to the 500-MiB budget, then past it: the allocator admits the first and
         /// refuses the second, which aborts the worker.

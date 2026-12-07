@@ -62,91 +62,75 @@ const OB: u32 = 1;
 const OW: u32 = 2;
 
 impl Case {
-    /// Whether the read may hand back the border texel: a runtime sampler's always.
-    fn bordered(&self) -> bool {
-        self.word.is_some() || self.rows.iter().any(|(_, w)| matches!(w, Want::Border(_)))
-    }
-
-    /// Run on every profile, with the border texels of a four-channel and a one-channel format
-    /// and each out-of-bounds alpha, and check Metal's result; returns the classes it ran on.
+    /// Run on every profile, through a texture of a four-channel format and one of a
+    /// one-channel format, each word carrying its border texels and its out-of-bounds alpha
+    /// (`TextureWord`), and check Metal's result; returns the classes it ran on.
     fn check(&self, bc: &[u8]) -> Vec<Class> {
         let (four, one) = match self.texel {
             Texel::Float => (PixelFormat::RGBA32Float, PixelFormat::R32Float),
             Texel::Int => (PixelFormat::RGBA32Sint, PixelFormat::R32Sint),
         };
-        let formats = [four, one]
-            .map(|pf| border_texels(pf, TextureSwizzleChannels::DEFAULT).expect("border texels"));
+        let formats = [(four, 0), (one, self.texel.one())].map(|(pf, alpha)| {
+            let bits = border_texels(pf, TextureSwizzleChannels::DEFAULT).expect("border texels");
+            (bits, alpha, identity_harness::word(pf))
+        });
         let mut ran = Vec::new();
         for (stem, p) in profiles() {
             let Some((plan, m)) = module(bc, self.entry, &stem, &p) else {
                 continue;
             };
             let class = class(&p, self.buffer);
-            let fact = RuntimeFact::BorderTexels { slot: TEXTURE };
-            assert_eq!(
-                plan.facts.contains(&fact),
-                self.bordered(),
-                "{stem}: {}",
-                self.entry
-            );
-            for bits in formats {
-                for alpha in [0, self.texel.one()] {
-                    let img = image(self.texel, self.shape, robust(class, alpha));
-                    let p_rows: Vec<[u32; 4]> = self.rows.iter().map(|(r, _)| *r).collect();
-                    let mut res = resources(
-                        &plan,
-                        &p_rows,
-                        self.rows.len() * self.out.len(),
-                        self.shape.2,
-                    );
-                    res.spec
-                        .insert(SpecKey::OutOfBoundsAlpha(TEXTURE), u64::from(alpha != 0));
-                    res.spec
-                        .insert(SpecKey::BorderTexels(TEXTURE), u64::from(bits));
-                    if let Some(w) = self.word {
-                        let fields = SamplerWord::READ_STATE;
-                        let key = SpecKey::SamplerState {
-                            slot: SAMPLER,
-                            fields,
+            // A read takes the border texels from the texture's resource ID's word, through a
+            // constexpr sampler and a runtime one alike.
+            for (bits, alpha, texture) in formats {
+                let img = image(self.texel, self.shape, robust(class, alpha));
+                let p_rows: Vec<[u32; 4]> = self.rows.iter().map(|(r, _)| *r).collect();
+                let mut ids =
+                    BTreeMap::from([(TEXTURE, identity_harness::resource_id(0, texture))]);
+                if let Some(w) = self.word {
+                    ids.insert(SAMPLER, identity_harness::resource_id(0, w));
+                }
+                let res = resources(
+                    &plan,
+                    &p_rows,
+                    self.rows.len() * self.out.len(),
+                    self.shape.2,
+                    &ids,
+                );
+                let images = bound(&plan, &img);
+                let (bufs, _) = run_both(&m, &res, &images, self.rows.len() as u32, &stem);
+                let want: Vec<u8> = self
+                    .rows
+                    .iter()
+                    .flat_map(|(_, want)| {
+                        let t = match want {
+                            Want::At((level, layer, sample, xyz)) => {
+                                let i =
+                                    img.index(*level, *layer, *sample, *xyz).expect("in bounds");
+                                img.texels[i]
+                            }
+                            Want::Zero => [0; 4],
+                            Want::Border(b) => {
+                                std::array::from_fn(|c| match bits >> (3 * c as u32 + b) & 1 {
+                                    1 => self.texel.one(),
+                                    _ => 0,
+                                })
+                            }
+                            Want::Oob => [0, 0, 0, alpha],
                         };
-                        res.spec.insert(key, u64::from(w & fields));
-                    }
-                    let images = bound(&plan, &img);
-                    let (bufs, _) = run_both(&m, &res, &images, self.rows.len() as u32, &stem);
-                    let want: Vec<u8> = self
-                        .rows
-                        .iter()
-                        .flat_map(|(_, want)| {
-                            let t = match want {
-                                Want::At((level, layer, sample, xyz)) => {
-                                    let i = img
-                                        .index(*level, *layer, *sample, *xyz)
-                                        .expect("in bounds");
-                                    img.texels[i]
-                                }
-                                Want::Zero => [0; 4],
-                                Want::Border(b) => {
-                                    std::array::from_fn(|c| match bits >> (3 * c as u32 + b) & 1 {
-                                        1 => self.texel.one(),
-                                        _ => 0,
-                                    })
-                                }
-                                Want::Oob => [0, 0, 0, alpha],
-                            };
-                            self.out.bytes(t)
-                        })
-                        .collect();
-                    for (i, (got, want)) in bufs[1]
-                        .chunks_exact(self.out.len())
-                        .zip(want.chunks_exact(self.out.len()))
-                        .enumerate()
-                    {
-                        assert_eq!(
-                            got, want,
-                            "{stem}: {} row {i} {:?}, border texels {bits:#x}, alpha {alpha:#x}",
-                            self.entry, self.rows[i].0
-                        );
-                    }
+                        self.out.bytes(t)
+                    })
+                    .collect();
+                for (i, (got, want)) in bufs[1]
+                    .chunks_exact(self.out.len())
+                    .zip(want.chunks_exact(self.out.len()))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        got, want,
+                        "{stem}: {} row {i} {:?}, border texels {bits:#x}, alpha {alpha:#x}",
+                        self.entry, self.rows[i].0
+                    );
                 }
             }
             ran.push(class);
@@ -686,6 +670,7 @@ fn a_clamp_to_edge_read_clamps_its_coordinate_into_the_texture() {
                     validated += 1;
                 }
                 Err(Error::NeedsInput(_)) => {}
+                Err(e) if formatless_read_refused(&e, &p) => {}
                 Err(e) => panic!("{stem}: {entry}: {e}"),
             }
         }
@@ -708,11 +693,58 @@ fn a_clamp_to_edge_read_clamps_its_coordinate_into_the_texture() {
     assert_eq!(buffer.check(&bc), [Class::Shader]);
 }
 
+/// Metal 4.1's `sparse_read(sampler s, ...)` through a clamp-to-edge sampler
+/// ([`SPARSE_EDGE_READS`]'s `sparse_edge`, its status word observed) reads the texel the same read
+/// with its status word unused (`edge_plain`) reads, and its residency is resident at every row:
+/// inside the texture, outside it, and at a level past its last, where the texel is zero in every
+/// lane. That is the constant resident word (`lower::texture`'s status words), as the M3 Max answers
+/// over a texture that is not sparse (the conformance case `sparse-read-through`).
+#[test]
+fn a_sparse_read_through_a_clamp_to_edge_sampler_reads_its_texel_resident() {
+    let Some(bc) = assemble_text("sparse_edge_reads", SPARSE_EDGE_READS) else {
+        return;
+    };
+    let rows = vec![
+        ([1, 2, 0, 0], at(0, [1, 2, 0])),
+        ([int(-1), 2, 0, 0], at(0, [0, 2, 0])),
+        ([5, int(-3), 0, 0], at(0, [3, 0, 0])),
+        ([int(i32::MIN), 7, 0, 0], at(0, [0, 3, 0])),
+        ([5, 5, 1, 0], at(0, [3, 3, 0])),
+        ([0, 0, 2, 0], Want::Zero),
+        ([1, 1, MAX, 0], Want::Zero),
+    ];
+    for (entry, out) in [("sparse_edge", Out::ResidentOne), ("edge_plain", Out::Vec4)] {
+        let case = Case {
+            entry,
+            texel: Texel::Float,
+            shape: PLANE,
+            buffer: false,
+            out,
+            word: None,
+            rows: rows.clone(),
+        };
+        assert_eq!(case.check(&bc), ALL, "{entry}");
+    }
+    // It links and passes `spirv-val` where it translates.
+    let mut validated = 0;
+    for (stem, p) in profiles() {
+        match compile(&bc, "sparse_edge", &p) {
+            Ok(a) => {
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: sparse_edge: {e}"));
+                validated += 1;
+            }
+            Err(Error::NeedsInput(_)) => {}
+            Err(e) => panic!("{stem}: sparse_edge: {e}"),
+        }
+    }
+    assert!(validated > 0);
+}
+
 /// Every read through a sampler translates, links and passes `spirv-val` where it translates:
 /// the constexpr, runtime and argument-buffer samplers' (`rt_table`), and an argument buffer's
-/// texture through `clamp_to_zero` (`rt_heap_zero`), `clamp_to_border` with an opaque white border
-/// (`rt_heap_ow`) and a runtime sampler (`rt_heap_arg`), whose border texels its handle-table entry
-/// holds.
+/// texture's through `clamp_to_zero` (`rt_heap_zero`), `clamp_to_border` with an opaque white
+/// border (`rt_heap_ow`) and a runtime sampler (`rt_heap_arg`), whose border texels its resource
+/// ID's word holds.
 #[test]
 fn every_read_through_a_sampler_validates_or_is_refused_typed() {
     let Some(bc) = read_through() else {
@@ -754,9 +786,7 @@ fn every_read_through_a_sampler_validates_or_is_refused_typed() {
                 Ok(a) => {
                     link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
                     validated += 1;
-                    if entry.starts_with("rt_heap") {
-                        heap += 1;
-                    }
+                    heap += usize::from(entry.starts_with("rt_heap"));
                 }
                 Err(Error::NeedsInput(_)) => {}
                 // A device without the descriptor-indexing features a handle heap needs refuses
@@ -765,12 +795,13 @@ fn every_read_through_a_sampler_validates_or_is_refused_typed() {
                     if entry.starts_with("rt_heap")
                         && u.feature == Feature::ArgumentBufferTextures
                         && u.needs != not_implemented.needs => {}
+                Err(e) if formatless_read_refused(&e, &p) => {}
                 Err(e) => panic!("{stem}: {entry}: {e}"),
             }
         }
     }
     assert!(validated > 0);
-    assert!(heap > 0, "no argument buffer's texture read translated");
+    assert!(heap > 0, "no argument buffer's texture read validated");
 }
 
 /// Metal's border texels per format (`metal::sampler::border_texels`), as the M3 Max read them
@@ -844,8 +875,10 @@ fn border_texels_follow_the_format_and_swizzle() {
         ),
         [[0, 1, 0, 0], [0, 1, 0, 0], [1, 1, 1, 0]]
     );
+    // A four-channel format without a swizzle: alpha 1 under opaque black, every channel 1 under
+    // opaque white.
     assert_eq!(
         border_texels(PixelFormat::RGBA32Float, plain),
-        Some(crate::metal::sampler::NEUTRAL_BORDER_TEXELS)
+        Some(0b110_100_100_100)
     );
 }

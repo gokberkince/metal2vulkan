@@ -16,14 +16,13 @@
 //!
 //! - `Direct` (a 32-lane subgroup; for a quad-only kernel, the subgroup at the size the device
 //!   gives, below) and `PartialFragment` (a narrower fragment subgroup whose upper Metal lanes are
-//!   permanently inactive): the simdgroup is the subgroup, so reductions, scans, votes,
-//!   `is_first`, and `broadcast_first` are the whole-subgroup `OpGroupNonUniform*` instructions,
-//!   and the Metal lane is `SubgroupLocalInvocationId`.
+//!   permanently inactive): the simdgroup is the subgroup, so min, max and bitwise reductions,
+//!   votes, `is_first`, and `broadcast_first` are the whole-subgroup `OpGroupNonUniform*`
+//!   instructions, and the Metal lane is `SubgroupLocalInvocationId`.
 //! - `Cluster32` (a 64- or 128-lane subgroup): the simdgroup is the aligned 32-lane cluster of
-//!   the calling lane, `base = L & ~31`, Metal lane `L & 31`. Reductions are `ClusteredReduce`
-//!   with cluster size 32, votes and `is_first`/`broadcast_first` read the cluster's ballot word
-//!   (`L >> 5`), absolute shuffles are `base | (idx & 31)`, and prefix sums are an exact
-//!   in-order sum over the active lanes of the cluster.
+//!   the calling lane, `base = L & ~31`, Metal lane `L & 31`. Min, max and bitwise reductions are
+//!   `ClusteredReduce` with cluster size 32, votes and `is_first`/`broadcast_first` read the
+//!   cluster's ballot word (`L >> 5`), and absolute shuffles are `base | (idx & 31)`.
 //! - `Emulated` (a kernel no subgroup tier runs, [`workgroup`], or any kernel compiled under
 //!   `LoweringInputs::emulated_simdgroups`, the variant a dispatch with a partial simdgroup runs
 //!   on): simdgroup `k` is the linear threads `[32k, 32k + 32)` of `LocalInvocationIndex`, and
@@ -34,6 +33,13 @@
 //!   instead: a thread reads only from an active thread (MSL 4.1 section 6.10.2), so the value is
 //!   not promised.
 //!
+//! On every subgroup tier a sum, product, prefix sum or prefix product is a tree of lane reads
+//! with ordinary arithmetic, never the device's subgroup arithmetic (`group::shuffle_tree`): five
+//! rounds, each reading the other block's partial, of lane `m ^ d` where every lane of the
+//! simdgroup takes part (rounds 1 and 2 by quad swaps where the stage takes quad instructions,
+//! the others by shuffle-xors) and of the block's first live lane by the ballot where some lane
+//! may not.
+//!
 //! **The widest mode.** Where the device's compiler chooses a kernel's SIMD width itself
 //! (`subgroupSizeControl` with `minSubgroupSize` below 32 and `maxSubgroupSize` 32, as ANV's
 //! 8 to 32), the `Direct` tier's pin to 32 lanes with full subgroups compiles the kernel in the
@@ -43,8 +49,8 @@
 //! device takes the `Emulated` tier instead when its entry, inlined, holds more than
 //! [`WIDEST_PIN_FLOOR`] instructions and its values are estimated to hold more than
 //! [`WIDEST_PIN_WORDS`] 32-bit words at once ([`pressure`], [`widest_pin`]): both tiers are exact
-//! (the `Emulated` tier keeps every simdgroup operation and lockstep barrier, through workgroup
-//! memory and barriers), and the emulated kernel takes no required size, so the driver chooses
+//! (the `Emulated` tier keeps every simdgroup operation, through workgroup memory and
+//! barriers), and the emulated kernel takes no required size, so the driver chooses
 //! its width. The census counts such a kernel once as [`WIDEST_PIN`]. A kernel the `Emulated`
 //! tier refuses (a 64-bit exchange, a scratch beside its arena past the device's shared memory)
 //! keeps the `Direct` tier.
@@ -103,13 +109,14 @@
 //! simdgroup or quad shuffle, shuffle-xor, relative shuffle, rotation, broadcast by lane, or fill,
 //! [`group::reads_lanes`]) where some lane of its group may not take part ([`partly_live`]) takes
 //! the ballot of the lanes executing it and reads a lane whose bit is clear through the calling
-//! lane, so no shuffle names an invocation outside the shuffle's tangle: SPIR-V makes such a
-//! shuffle's result poison, and a branch or an index that consumes poison is undefined behavior.
-//! What a lane reads in place of one that takes no part is unspecified: a thread reads only from
-//! an active thread (MSL 4.1 section 6.10.2), so the value is not promised. A kernel's simdgroups
-//! are whole there (`subgroup::requirement`), so in a uniform block every lane takes part and the
-//! plain shuffles stand. Outside kernels every such operation takes that form but a fragment's
-//! read within its quad (**Helpers**, below), and on
+//! lane (a simdgroup sum's or product's rounds read each block's first lane found by the ballot,
+//! `group::shuffle_tree`), so no shuffle names an invocation outside the
+//! shuffle's tangle: SPIR-V makes such a shuffle's result poison, and a branch or an index that
+//! consumes poison is undefined behavior. What a lane reads in place of one that takes no part is
+//! unspecified: a thread reads only from an active thread (MSL 4.1 section 6.10.2), so the value is
+//! not promised. A kernel's simdgroups are whole there (`subgroup::requirement`), so in a uniform
+//! block every lane takes part and the plain shuffles stand. Outside kernels every such operation
+//! takes that form but a fragment's read within its quad (**Helpers**, below), and on
 //! `PartialFragment` a source at or above the subgroup's size, a permanently inactive Metal lane,
 //! is read through the calling lane without the ballot's bit extract or a shuffle naming it.
 //!
@@ -162,11 +169,12 @@
 //! `half` and `bfloat` widened in an `f32`. Moving lanes is exact on the container. A signed
 //! `min`/`max` of a narrow integer sign-extends first; every integer result is masked back to its
 //! width (a product's low bits are its operands' whatever their sign), and a narrow float sum or
-//! product is rounded to its format. Float sums and products record
+//! product is rounded to its format. A `half` simdgroup sum or product is Metal's tree of `half`
+//! operations on every tier, each step rounded (`group::half_tree`, measured); the other float
+//! sums, products and prefix sums and products of a simdgroup record
 //! `PrecisionNote::ReductionOrder`. A `double` needs `shaderSubgroupExtendedTypes`. Metal has no
 //! simdgroup or quad function that moves or combines 64-bit integers, so a call of one is
-//! `InvalidInput` on every profile; a 64-bit mask is not such a value (the ballot's is two words
-//! without `shaderInt64`).
+//! `InvalidInput` on every profile; a 64-bit mask is not such a value.
 //!
 //! **Not subgroup operations.** `air.all`/`air.any` of a `bool` vector are `OpAll`/`OpAny`, and
 //! `air.is_uniform` (Metal's `uniform<T>` assertion, whose result the frontend feeds to
@@ -178,11 +186,9 @@
 //! **Reconvergence**. An entry with a tangled instruction declares `MaximallyReconvergesKHR` where
 //! the profile has `shaderMaximalReconvergence`; otherwise it declares
 //! `SubgroupUniformControlFlowKHR` where available, and the artifact records
-//! `Reconvergence::ImplementationDefined` for every profile without maximal reconvergence. A
-//! threadgroup barrier the lockstep pass inserted stands where the whole threadgroup runs together
-//! and depends on no reconvergence (`sync::barrier::BarrierPlan::uniform_placed`): an entry whose
-//! only tangled instructions are such barriers declares no mode and records `Guaranteed`, as does
-//! an emulated kernel whose others are emulated sites (`workgroup::check`). Three kinds stand
+//! `Reconvergence::ImplementationDefined` for every profile without maximal reconvergence. An
+//! emulated kernel whose tangled instructions are all emulated sites declares no mode and records
+//! `Guaranteed` (`workgroup::check`). Three kinds stand
 //! where their invocations reach them together, which SPIR-V's own reconvergence gives but in a
 //! loop a back edge re-enters from inside a selection: a fragment's derivatives, implicit-LOD
 //! samples and LOD queries (`SelectCx::derivatives`), which are Metal's only where the quad
@@ -220,10 +226,11 @@ use crate::budget::Meter;
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::{self, OpBits, SimdClass, Tier};
 use crate::error::{
-    Capability, Error, Feature, InputError, InputErrorKind, Location, LowerFamily, Unsupported,
+    Capability, Error, Feature, InputError, InputErrorKind, Location, LowerFamily, StageIoCause,
+    Unsupported,
 };
 use crate::lower::arith;
-use crate::lower::arith::legal::{form_on, wide_form_on, Form, Held, LoweredConst};
+use crate::lower::arith::legal::{form_on, Form, Held, LoweredConst};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::{FamilyStrategy, Strategy};
@@ -260,6 +267,13 @@ pub struct GroupPlan {
     /// partly live blocks; elsewhere it is a shuffle from the lane it reads, through the live lanes
     /// outside kernels, where a quad may lack a lane.
     pub quad_instructions: bool,
+    /// The function is a kernel or fragment function whose stage takes Vulkan's quad
+    /// instructions, which Vulkan gives those two stages without
+    /// `subgroupQuadOperationsInAllStages`: where every lane takes part, a simdgroup sum's,
+    /// product's or prefix form's rounds 1 and 2 read the other block by
+    /// `OpGroupNonUniformQuadSwap` there, and by shuffle-xors by 1 and 2 elsewhere, the same lanes
+    /// (`group::other_block`).
+    pub quad_swaps: bool,
     /// The function is a fragment function, whose quads hold helpers ([`full_quads`]): a quad
     /// operation that reads only its quad reads it through quad instructions, which Vulkan runs
     /// over the quad's helpers whatever the entry's reconvergence (section 9.31, "Helper
@@ -346,11 +360,6 @@ pub struct SimdPlan {
     /// In the `Emulated` tier, the words each lane publishes to the scratch in the widest
     /// exchange of the function; 0 when no operation exchanges values.
     pub exchange_words: u32,
-    /// In the `Emulated` tier under the identity domains, the tier's exchange and vote barriers
-    /// run under a workgroup-uniform branch on `1 < N`, the threadgroup's threads: a threadgroup
-    /// of one thread exchanges with itself alone, in program order, and executes none of them
-    /// (`workgroup::Declared::several`).
-    pub guarded_barriers: bool,
     /// The predicated walk of a kernel with a synchronization outside workgroup-uniform control
     /// flow: an emulated site or threadgroup barrier in the `Emulated` tier, a workgroup barrier in
     /// every other tier.
@@ -528,10 +537,9 @@ pub fn finish(
         let direct = raise(base, plan.direct_ops);
         let cluster = raise(base, plan.cluster_ops);
         // The emulated tier is the kernels' fallback: a `Cluster32` tier the cluster classes
-        // reach is preferred to it, except in a kernel compiled for emulated simdgroups or one
-        // whose lockstep order needs them, whose tier is `Emulated` whatever its class.
-        let emulated = (cx.inputs.emulated_simdgroups || cx.entry.lockstep.emulated)
-            && cx.stage == Stage::Kernel;
+        // reach is preferred to it, except in a kernel compiled for emulated simdgroups, whose
+        // tier is `Emulated` whatever its class.
+        let emulated = cx.inputs.emulated_simdgroups && cx.stage == Stage::Kernel;
         cx.simd = if emulated {
             direct
         } else {
@@ -570,9 +578,6 @@ pub fn finish(
     let fragment = cx.stage == Stage::Fragment;
     let (mut others, mut reached) = (false, false);
     for &v in &cx.tangled {
-        if !crate::lower::sync::barrier::reconverges(barriers, v) {
-            continue;
-        }
         if (fragment && cx.derivatives.contains(&v))
             || barriers.threadgroup.contains(&v)
             || together.contains(&v)
@@ -691,12 +696,7 @@ pub fn declare(
         return Ok(Declared {
             lane: Some(lane),
             size: None,
-            emu: Some(workgroup::declare(
-                mb,
-                plan.stage,
-                simd.exchange_words,
-                simd.guarded_barriers,
-            )?),
+            emu: Some(workgroup::declare(mb, plan.stage, simd.exchange_words)?),
             vote: None,
         });
     }
@@ -754,8 +754,8 @@ fn reads_live_lanes(s: &Strategy) -> bool {
 /// The tangled instructions of a kernel compiled without partial threadgroups or a flat grid that
 /// stand in a block every invocation of its workgroup executes together, the same number of times
 /// (`uniform`, under the kernel's unit axes: `divergent::workgroup_uniformity`): from `uniform`
-/// where `partly_live` computed it, else computed here where some tangled instruction is neither
-/// a threadgroup barrier nor one the lockstep pass placed. Empty for every other function. A
+/// where `partly_live` computed it, else computed here where some tangled instruction is not a
+/// threadgroup barrier. Empty for every other function. A
 /// kernel compiled with partial threadgroups or a flat grid (`LoweringInputs::flat_grid`) has
 /// none: its invocations past the grid return before the body, and SPIR-V reconverges only over
 /// all invocations, those that returned included ("Invocations may only resume executing the
@@ -774,9 +774,7 @@ fn together(
 ) -> Result<BTreeSet<ValueId>, Error> {
     let mut together = BTreeSet::new();
     let barriers = &cx.families.barrier;
-    let wanted = cx.tangled.iter().any(|&v| {
-        crate::lower::sync::barrier::reconverges(barriers, v) && !barriers.threadgroup.contains(&v)
-    });
+    let wanted = (cx.tangled.iter()).any(|&v| !barriers.threadgroup.contains(&v));
     let returns_early = cx.inputs.partial_threadgroups || cx.inputs.flat_grid;
     if cx.stage != Stage::Kernel || returns_early || !wanted {
         return Ok(together);
@@ -976,7 +974,7 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &crate::air::abi::ParamBinding) ->
         .ok_or_else(|| cx.invariant("a fragment lane parameter without a type"))?;
     let form = form_on(cx.entry, cx.profile, ty)?;
     if !form.is_int() || form.lanes != 1 || form.container() != 32 {
-        return Err(Unsupported::not_implemented(Feature::Lowering(LowerFamily::StageIo)).into());
+        return Err(Unsupported::stage_io(StageIoCause::BuiltinType).into());
     }
     let ops = match builtin {
         Builtin::ThreadsPerSimdgroup => return Ok(()),
@@ -1202,13 +1200,7 @@ fn select_group(
             Location::function(cx.entry.ep.name.clone(), None, Some(at.raw())),
         )));
     }
-    // A simdgroup's 64-bit ballot or active mask is two words without `shaderInt64`.
-    let mask = matches!(g.op, GroupOp::Ballot | GroupOp::ActiveThreadsMask);
-    let form = if mask && g.scope == GroupScope::Simdgroup {
-        wide_form_on(cx.entry, cx.profile, inst.ty)?
-    } else {
-        form_on(cx.entry, cx.profile, inst.ty)?
-    };
+    let form = form_on(cx.entry, cx.profile, inst.ty)?;
     if form.container() == 64
         && moves_values(g.op)
         && !cx
@@ -1249,6 +1241,8 @@ fn select_group(
         konst,
         quad_instructions: cx.stage == Stage::Kernel
             && cx.profile.fields().subgroup.quad_instructions(cx.stage),
+        quad_swaps: matches!(cx.stage, Stage::Kernel | Stage::Fragment)
+            && cx.profile.fields().subgroup.quad_instructions(cx.stage),
         helpers: cx.stage == Stage::Fragment,
     };
     group::check(&plan).map_err(|()| not_lowered())?;
@@ -1260,11 +1254,15 @@ fn select_group(
         // `nsz` on the call, the entry keeps signed zeros, infinities, and NaNs.
         arith::fp_env(cx, call.fmf, form);
     }
-    // A float sum's or product's association order is the device's; Metal's measured order is a
-    // pairwise tree over the lanes for the reductions. A quad's reads its lanes on every tier in
-    // Metal's order (measured): a prefix sum or product one by one in lane order, a reduction as
-    // `(x0 op x1) op (x2 op x3)`.
-    if matches!(arith, Some(GroupArith::FAdd | GroupArith::FMul)) && g.scope != GroupScope::Quad {
+    // A float sum's or product's association order can differ from Metal's: every tier takes the
+    // pairwise tree over the lanes for a simdgroup reduction (`group::shuffle_tree`), Metal's
+    // measured order for a `half` one (`group::half_tree`), and its own order for a prefix sum. A
+    // quad's reads its lanes on every tier in Metal's order (measured): a prefix sum or product one
+    // by one in lane order, a reduction as `(x0 op x1) op (x2 op x3)`.
+    if matches!(arith, Some(GroupArith::FAdd | GroupArith::FMul))
+        && g.scope != GroupScope::Quad
+        && !group::half_tree(&plan)
+    {
         cx.precision.insert(PrecisionNote::ReductionOrder);
     }
     let simd = &mut cx.families.simd;

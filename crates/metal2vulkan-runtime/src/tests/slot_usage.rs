@@ -17,6 +17,9 @@
 //!   made for shader writes, whose usage is its texture's too (the runtime's known gap of
 //!   swizzles: the write runs and stores the texel unswizzled, where Metal answers the view's
 //!   usage as `ShaderRead` and `PixelFormatView` alone and its validation stops the write). A
+//!   destination of `ShaderRead | RenderTarget | BlockWritesOnly` (`0x10005`) is written too:
+//!   Metal's validation takes the private bit `0x10000` as granting a kernel's write, and plain
+//!   Metal's write lands (an Apple M3 Max, macOS 27.0.1, job m3-max-83917). A
 //!   source made for render-target use alone (a colour target, which has an index and null
 //!   elements) and a destination made for shader reads alone (which has no storage element) each
 //!   refuse the dispatch, `Refusal::TextureUsageAtSlot` with the kernel's stage, the slot and the
@@ -32,7 +35,7 @@
 //! test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, library, pass, read, run, state, target, Buffers, SIDE,
@@ -47,9 +50,9 @@ mod on_device {
     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
 
     /// Every texel of a source.
-    const TEXEL: [u8; 4] = [64, 128, 192, 255];
+    pub(crate) const TEXEL: [u8; 4] = [64, 128, 192, 255];
     /// Every byte a write's destination and an output hold before the work.
-    const FILL: u8 = 0xee;
+    pub(crate) const FILL: u8 = 0xee;
 
     /// What a dispatch or a draw answered: `None` where it ran, the refusal where it refused.
     fn answer(result: Result<(), Error>) -> Option<Refusal> {
@@ -71,7 +74,7 @@ mod on_device {
 
     /// A Shared 2D `RGBA8Unorm` texture `side` texels a side, of `usage`, at `index`, each texel
     /// `texel`.
-    fn texture(
+    pub(crate) fn texture(
         device: &Device,
         side: u32,
         usage: TextureUsage,
@@ -103,7 +106,7 @@ mod on_device {
     }
 
     /// The texels of `texture`'s first level, `side` texels a side.
-    fn texels(texture: &Texture, side: u32) -> Vec<u8> {
+    pub(crate) fn texels(texture: &Texture, side: u32) -> Vec<u8> {
         let row = 4 * side as usize;
         let mut bytes = vec![0; row * side as usize];
         let whole = Region {
@@ -130,7 +133,7 @@ mod on_device {
     }
 
     /// A kernel of `library`'s function `name`.
-    fn kernel(library: &crate::Library, name: &str) -> ComputePipelineDescriptor {
+    pub(crate) fn kernel(library: &crate::Library, name: &str) -> ComputePipelineDescriptor {
         let function = library.function(name).expect("the kernel");
         ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(function)))
     }
@@ -165,6 +168,7 @@ mod on_device {
                 (TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE);
             let (view_usage, target_usage) =
                 (TextureUsage::PIXEL_FORMAT_VIEW, TextureUsage::RENDER_TARGET);
+            let block_writes = TextureUsage::BLOCK_WRITES_ONLY;
             let source = |usage, index| texture(&device, 4, usage, index, TEXEL);
             let destination = |usage, index| texture(&device, 2, usage, index, [FILL; 4]);
             let plain = |usage, index| {
@@ -229,6 +233,12 @@ mod on_device {
                     readable.clone(),
                     plain(shader_read, Some(10)),
                     refused(Stage::Kernel, 1, shader_read),
+                ),
+                (
+                    "a destination of render-target, shader-read and block-write usage",
+                    readable.clone(),
+                    plain(shader_read | target_usage | block_writes, Some(15)),
+                    None,
                 ),
                 (
                     "a swizzled view's destination",

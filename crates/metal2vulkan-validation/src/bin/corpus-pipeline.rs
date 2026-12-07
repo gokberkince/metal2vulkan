@@ -303,11 +303,10 @@ fn run() -> Result<(), String> {
 }
 
 /// The compile device of an engine sweep of profile `stem` as the runtime's device describes it
-/// (`engine::runtime_description`), created under the default policy.
+/// (`engine::runtime_description`).
 fn compile_device(stem: &str) -> Result<WorkerDevice, String> {
     let description = engine::runtime_description(stem)?;
-    WorkerDevice::new(description, metal2vulkan::device::DevicePolicy::default())
-        .map_err(|error| format!("{stem}: {error}"))
+    WorkerDevice::new(description).map_err(|error| format!("{stem}: {error}"))
 }
 
 /// What one engine sweep compiles: profile P, and the corpus or the owned fixtures.
@@ -616,10 +615,10 @@ struct Tally {
     /// The current row's compile worker time, when the worker reported one: its row's last
     /// column.
     row_compile: Option<Duration>,
-    /// The peak compile-worker process-group RSS.
+    /// The peak compile-worker process-group memory.
     peak_compile_rss: Option<(String, u64)>,
-    /// The largest counting-allocator peak a compile worker reported, which the RSS sampler can
-    /// miss.
+    /// The largest counting-allocator peak a compile worker reported, which the memory sampler
+    /// can miss.
     peak_compile_allocator: Option<(String, u64)>,
 }
 

@@ -35,8 +35,7 @@ use crate::error::{Error, Feature};
 use crate::intrinsics::{self, DeclClass};
 use crate::ir::{
     AddrSpace, Align, CallConv, Const, ConstId, Constant, DataLayout, FuncId, Function, Global,
-    GlobalId, Linkage, ModuleParts, Param, Section, SyncScope, Type, TypeId, UnnamedAddr,
-    Visibility,
+    GlobalId, Linkage, ModuleParts, Param, Section, SyncScope, Type, UnnamedAddr, Visibility,
 };
 
 /// Relative value ids, names in the module-level `VALUE_SYMTAB`.
@@ -178,7 +177,6 @@ pub(crate) fn decode(
         type_ids: TypeIds::default(),
         value_type_ids: Vec::new(),
         intrinsics: Vec::new(),
-        legacy_mem: Vec::new(),
         marker_consts: Vec::new(),
         function_blocks: 0,
         fn_entries: Vec::new(),
@@ -364,9 +362,6 @@ struct ModuleDecoder<'a> {
     value_type_ids: Vec<u32>,
     /// Every declaration named `air.*`/`llvm.*` with its class, in function id order.
     intrinsics: Vec<(FuncId, DeclClass)>,
-    /// Every pre-LLVM 7 memory intrinsic declaration, declared in its modern form, with the type
-    /// its calls spell, in function id order.
-    legacy_mem: Vec<(FuncId, TypeId)>,
     /// With `opts.drop_unused_markers`, every constant operand of a dropped marker call.
     marker_consts: Vec<ConstId>,
     function_blocks: u32,
@@ -628,8 +623,10 @@ impl<'a> ModuleDecoder<'a> {
         let align = align(op(4)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
         let section = self.section(s, C, op(5)?)?;
         let opt = |i: usize| s.ops().get(base + i).copied().unwrap_or(0);
-        // Thread-local storage and comdats are rejected at decode.
-        if opt(7) != 0 || opt(11) != 0 {
+        // Thread-local storage is read only in the thread space, where Metal gives each thread
+        // an object of its own; elsewhere, and comdats, are rejected at decode.
+        let thread_local = opt(7) != 0;
+        if (thread_local && space != AddrSpace::Thread) || opt(11) != 0 {
             return Err(s.unsupported(Feature::ModuleRecord { code: C }));
         }
         let global = Global {
@@ -639,6 +636,7 @@ impl<'a> ModuleDecoder<'a> {
             constant: flags & 1 != 0,
             init: None,
             externally_initialized: opt(9) != 0,
+            thread_local,
             linkage,
             visibility: visibility(linkage, opt(6)),
             unnamed_addr: unnamed_addr(opt(8)),
@@ -737,45 +735,15 @@ impl<'a> ModuleDecoder<'a> {
                 Some(r.ok_or_else(|| s.malformed(MODULE_BLOCK, C))?)
             }
         };
-        let (attrs, ret_attrs, mut param_attrs, mut enums) = match resolved {
+        let (attrs, ret_attrs, mut param_attrs, enums) = match resolved {
             Some(r) => (r.func, r.ret, r.params, r.enums),
             None => Default::default(),
         };
+        let mut params = Vec::new();
+        m.reserve(&mut params, arity)?;
         let missing = arity.saturating_sub(param_attrs.len());
         m.reserve(&mut param_attrs, missing)?;
         param_attrs.resize(arity, Default::default());
-        // A pre-LLVM 7 memory intrinsic is declared in its modern form, without the alignment
-        // operand; its calls, which spell the written type, drop that operand
-        // (`FnCx::legacy_mem`).
-        let written_ty = ty;
-        let legacy = if is_proto {
-            self.parts
-                .symbols
-                .get(name)
-                .and_then(|n| intrinsics::legacy_mem_params(n, &self.parts.types, ty))
-        } else {
-            None
-        };
-        let ty = match legacy {
-            None => ty,
-            Some(modern) => {
-                let ret = match self.parts.types.get(ty) {
-                    Some(Type::Function { ret, .. }) => *ret,
-                    _ => return Err(s.err(BitcodeError::BadType)),
-                };
-                intrinsics::drop_legacy_align(&mut param_attrs);
-                intrinsics::drop_legacy_align(&mut enums.params);
-                let function = Type::Function {
-                    ret,
-                    params: modern.into_boxed_slice(),
-                    vararg: false,
-                };
-                self.parts.types.intern(function, m)?
-            }
-        };
-        let arity = param_attrs.len();
-        let mut params = Vec::new();
-        m.reserve(&mut params, arity)?;
         params.extend(
             param_attrs
                 .into_iter()
@@ -801,10 +769,6 @@ impl<'a> ModuleDecoder<'a> {
         if !enums.is_empty() {
             m.charge(std::mem::size_of_val(&enums))?;
             self.enum_attrs.set_func(f, enums);
-        }
-        if ty != written_ty {
-            grow(m, &mut self.legacy_mem)?;
-            self.legacy_mem.push((f, written_ty));
         }
         if let Some(words) = offset {
             grow(m, &mut self.fn_entries)?;
@@ -900,7 +864,6 @@ impl<'a> ModuleDecoder<'a> {
             md_ids: self.md_ids,
             sync_scopes: &self.sync_scopes,
             intrinsics: &self.intrinsics,
-            legacy_mem: &self.legacy_mem,
             alloca_space: data_layout.alloca_space,
             inst_total: &mut self.inst_total,
             keep_enums: self.opts.enum_attrs,

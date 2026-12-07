@@ -112,7 +112,7 @@ another's: a pipeline the runtime refuses on MoltenVK for a structural reason ca
 lavapipe, and a global row would then fail the lavapipe run for existing. The field is held, without
 case, against the venue's own description — its device name, for a CPU implementation the host's
 widest vector instruction set (`llvmpipe (LLVM 23.1.4, 256 bits) on x86-64 AVX-512`, which its
-compiler targets and its answers follow), then its driver and API version — so a row can name one
+compiler targets), then its driver and API version — so a row can name one
 device (`Apple M3 Max`), one implementation (`llvmpipe`), one host's (`on x86-64 AVX2`) or a family
 of them, and a venue that joins later needs no new vocabulary. `*` means every venue, and it is the
 **stronger** claim rather than the looser one: the row is then held on every venue the run selected
@@ -134,7 +134,12 @@ replaying one case does not read every other row as fixed, and a run on one venu
 another venue's rows as fixed.
 
 A row's identity is its case, the verdict it expects, the site and the answer there, so a gap that
-changed into another gap at the same site is a new gap and not the old one.
+changed into another gap at the same site is a new gap and not the old one. Where the hosts a venue
+covers answer a site differently by a property the venue does not state, the row lists each answer
+recorded there with ` | ` between them, and its gap names the run each came from: llvmpipe of one
+Mesa and LLVM stores the `x3` sites of `fetch-ordered-*-srgb` at 6304 elements on one x86-64
+AVX-512 host and at 6496 on others. Such a row covers each answer it lists and no other, and is
+held while the run answers any of them.
 
 For a divergence the answer says **how much** moved — how many of the site's leaves differ, and the
 largest difference where the values are numbers — and never where the walk first noticed. Two
@@ -325,17 +330,21 @@ one.
 | `chroma_pairs` | What a copy of a 4:2:2 chroma-pair texture moved, and what a kernel's `read()` of one answers | run on Metal |
 | `ycbcr_textures` | What Metal says about every two-plane YCbCr format's descriptors, and its `read()` of a `420v` surface's texels | the descriptors run on Metal; the texels carried, a YCbCr texture needs an IOSurface |
 | `ycbcr_minify` | Where a minified 10-bit YCbCr texture's linear footprint puts the switch, along each axis | carried; a YCbCr texture needs an IOSurface |
+| `ycbcr_plane_samples` | What a kernel's `read()` of each texel and its `sample()` under six sampler states answer of an `RGB8_420_2P` texture over a `420f` surface and of `RGB8_444_2P` and `YCBCR8_444_2P` ones over `444f` surfaces, the formats the runtime holds as their planes, over noise codes, and a linear sample's over a smooth gradient; their gathers of each component; and a gather of an ordinary texture through an argument buffer while such a texture lives | run on Metal |
 | `compute_threadgroups` | What the threads of a 32-, 64- and 1024-thread threadgroup wrote through a simdgroup shuffle | run on Metal; the over-limit row carried from an Apple M4 |
 | `buffer_blits` | Where a blit encoder's buffer fills and copies landed, overlapping ones included | run on Metal |
 | `simdgroup_lockstep` | The threadgroup words two loops only a simdgroup's lockstep orders came to | run on Metal |
 | `color_write_masks` | Which channels of a texel a draw changes under a write mask of none, some and all of them | run on Metal |
 | `blend_sweeps` | Every settable `MTLBlendFactor` in each of the four slots, every `MTLBlendOperation` against six factor pairs and against each other, all sixteen write masks with the blend on and off, blending enabled against disabled, the blend colour at and outside its range, and the `Source1` factors through a second fragment output | run on Metal |
 | `fresh_contents` | What a new buffer or texture reads before anything writes it, and after memory that was written was released | run on Metal |
+| `managed_naming` | Which commit takes a Managed buffer's named range to a second copy: a compute slot, `useResource:`, a vertex slot, a blit source and a reach through the address alone, each against a write after the name | carried; an AMD Radeon Pro 5300M's table, as the oracle keeps one copy |
 | `argument_encoders` | What an argument encoder says of a layout, which word of an argument buffer each argument landed in, and what the kernel then sampled through it | run on Metal |
 | `function_bindings` | What a kernel's reflection says each argument is: the binding, its subprotocol's fields, and an argument buffer's struct type member by member | run on Metal |
 | `indirect_commands` | What an indirect command buffer's CPU-encoded compute and render commands ran: both dispatch kinds, ordinary and indexed draws, the resets, the barriers, an attribute stride, a stage-in region, and the descriptor properties no execution needs | run on Metal |
 | `reconvergence` | The nearest and trilinear samples at the implicit level of detail and a fine derivative pair, after each construct a fragment reconverges from and through a texture a ternary on two handles chooses; the trilinear sample is a site of its own, since its bits are the device's filter | run on Metal |
 | `quad_helpers` | What a fragment's quad votes, ballot, `is_first` and active mask, and its simdgroup sums, minimum, maximum, bitwise reductions, votes and lane counts answer over quads a triangle covers in part, each before a derivative its helpers still compute; the simdgroup functions over one partly covered quad alone | run on Metal |
+| `unmatched_varyings` | Whether a render pipeline links whose fragment input reads a varying at another numeric class, bit width or component count than its vertex function writes it, or at a key no output writes, and the bits such an input reads where it links | run on Metal |
+| `shared_exponent_draws` | The `RGB9E5Float` word a draw stores for a `half4` output converted from a `float4`, a `half4` output loaded as it is (every bit pattern), and a `float4` output, with and without fast math | run on Metal |
 
 A carried answer is our own measurement of this chip, stated in the shape the case emits, and its
 case forbids re-recording with the reason why. Record mode refuses such a case rather than

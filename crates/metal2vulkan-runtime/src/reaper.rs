@@ -13,7 +13,7 @@
 //! (`crate::memory::Pool::release`).
 
 use crate::arrays::Owner;
-use crate::counters::Gauge;
+use crate::counters::{Counters, Gauge};
 use crate::device::{lock, Core};
 use crate::memory::Loose;
 use crate::submit::Held;
@@ -28,6 +28,10 @@ use std::time::Instant;
 pub(crate) struct Reaper {
     state: Mutex<State>,
     changed: Condvar,
+    /// The device's counters: a free or a released image queued counts in
+    /// [`Gauges::releases_waiting`](crate::Gauges::releases_waiting) until the reaper has done
+    /// it.
+    counters: Counters,
 }
 
 struct State {
@@ -72,7 +76,13 @@ pub(crate) enum Free {
         backing: Backing,
     },
     /// A dropped texture view's image views; the textures gauge falls with them.
-    Views([Option<vk::ImageView>; 2]),
+    Views([Option<vk::ImageView>; 3]),
+    /// A render pass object no pipeline or command buffer holds any longer
+    /// (`crate::render_pass`); the render passes gauge falls with it.
+    RenderPass(vk::RenderPass),
+    /// A pass's framebuffer, once its command buffer retired (`crate::render_pass`); the
+    /// framebuffers gauge falls with it.
+    Framebuffer(vk::Framebuffer),
     /// A dropped image's shadow (`crate::shadow`), its image and memory of `bytes`, freed as a
     /// texture's are; the shadow gauges fall with it.
     Shadow {
@@ -82,6 +92,9 @@ pub(crate) enum Free {
     },
     /// A dropped texture's view of its image's shadow.
     ShadowView(vk::ImageView),
+    /// A dropped texture's view of its alpha plane over a surface, its element of set 2
+    /// (`crate::texture`'s `Planes`).
+    PlaneView(vk::ImageView),
     /// A released texture's run of set 1's level elements, by its first element
     /// (`Arrays::vacate_levels`).
     LevelElements(u32),
@@ -120,7 +133,7 @@ pub(crate) enum Free {
 }
 
 impl Reaper {
-    pub(crate) fn new() -> Reaper {
+    pub(crate) fn new(counters: Counters) -> Reaper {
         Reaper {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
@@ -128,13 +141,24 @@ impl Reaper {
                 until: None,
             }),
             changed: Condvar::new(),
+            counters,
         }
     }
 
-    /// Queues a job. Once the reaper has ended, a free waits for the core's drop.
+    /// Queues a job. A free or a released image counts as a release waiting until it is done
+    /// ([`Reaper::done`]). Once the reaper has ended, a free waits for the core's drop.
     pub(crate) fn give(&self, job: Job) {
+        if !matches!(job, Job::Teardown(_)) {
+            self.counters.rise(Gauge::ReleasesWaiting);
+        }
         lock(&self.state).jobs.push_back(job);
         self.changed.notify_one();
+    }
+
+    /// A free or a released image [`Reaper::give`] queued is done: its objects' gauges fell
+    /// first.
+    fn done(&self) {
+        self.counters.fall(Gauge::ReleasesWaiting);
     }
 
     /// Wakes the reaper: to see when to look at the pipeline cache, after the first creation since
@@ -166,8 +190,12 @@ impl Reaper {
         let jobs = std::mem::take(&mut lock(&self.state).jobs);
         for job in jobs {
             match job {
-                Job::Free(object) => free(core, object),
-                Job::Released(..) | Job::Teardown(_) => {}
+                Job::Free(object) => {
+                    free(core, object);
+                    self.done();
+                }
+                Job::Released(..) => self.done(),
+                Job::Teardown(_) => {}
             }
         }
     }
@@ -179,7 +207,7 @@ impl Reaper {
 /// # Safety
 ///
 /// The image bound to it is destroyed.
-unsafe fn free_backing(core: &Core, backing: Backing) {
+pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
     match backing {
         Backing::Own(memory, bytes, spilled) => {
             let loose = Loose::Texture {
@@ -243,13 +271,25 @@ pub(crate) fn free(core: &Core, object: Free) {
         }
         Free::Views(views) => {
             // SAFETY: no pending work uses them: every command buffer that used the view held it
-            // until it retired, and its elements of set 1 are null.
+            // until it retired, and its elements of sets 1 and 2 are null.
             unsafe {
                 for view in views.into_iter().flatten() {
                     device.destroy_image_view(view, None);
                 }
             }
             core.counters.fall(Gauge::Textures);
+        }
+        Free::RenderPass(pass) => {
+            // SAFETY: no pipeline made against it and no pending command buffer that began it is
+            // left: each held it until it went, and a pipeline's free comes before it.
+            unsafe { device.destroy_render_pass(pass, None) };
+            core.counters.fall(Gauge::RenderPasses);
+        }
+        Free::Framebuffer(framebuffer) => {
+            // SAFETY: no pending command buffer that began a pass through it is left: each held
+            // it until it retired.
+            unsafe { device.destroy_framebuffer(framebuffer, None) };
+            core.counters.fall(Gauge::Framebuffers);
         }
         Free::Shadow {
             image,
@@ -269,6 +309,9 @@ pub(crate) fn free(core: &Core, object: Free) {
         // SAFETY: no pending work uses it: every command buffer that read through it held its
         // texture until it retired, and its element of set 1 is null or another texture's.
         Free::ShadowView(view) => unsafe { device.destroy_image_view(view, None) },
+        // SAFETY: no pending work uses it: every command buffer that read through it held its
+        // texture until it retired, and its element of set 2 is null or another texture's.
+        Free::PlaneView(view) => unsafe { device.destroy_image_view(view, None) },
         // SAFETY: no pending work reads the run: every command buffer that bound the texture held
         // it until it retired, and no resource ID reaches the run.
         Free::LevelElements(first) => unsafe {
@@ -395,13 +438,17 @@ pub(crate) fn run(core: Arc<Core>) {
             }
         };
         match next {
-            Next::Job(Job::Free(object)) => free(&core, object),
+            Next::Job(Job::Free(object)) => {
+                free(&core, object);
+                reaper.done();
+            }
             Next::Job(Job::Released(image, bytes)) => {
                 if let Some(image) = image.upgrade() {
                     // Where this is the image's last holder, it goes here, after the work lock.
                     let held = Held::Texture(image);
                     core.work.release(&core, &held, bytes);
                 }
+                reaper.done();
             }
             Next::Job(Job::Teardown(teardown)) => teardown(&core),
             // SAFETY: the caches are the core's device's.

@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::air::container::sha256;
 use crate::air::error::{AbiError, ContainerError, InputErrorKind};
 use crate::budget::{Budget, Meter};
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::{DescriptorError, Error, Feature, InternalKind, Needs};
 use crate::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library};
 use crate::metal;
@@ -61,9 +61,9 @@ fn fixture(stem: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Committed profile `stem` as a device with the resident-table domains.
+/// Committed profile `stem` as a device.
 fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem), DevicePolicy::RESIDENT_TABLES).expect("device")
+    Device::from_queries(description(stem)).expect("device")
 }
 
 /// Committed profile `stem` as the Khronos reader describes it.
@@ -299,7 +299,10 @@ fn a_compute_pipeline_compiles_from_a_function() {
         assert_eq!(pipe.stage.entry_point, "main");
         assert_eq!(pipe.stage.stage, crate::vk::ShaderStage::COMPUTE);
         assert_eq!(pipe.layout.sets.len(), 1);
-        assert_eq!(pipe.layout.sets[0].bindings.len(), 1, "{stem}");
+        // The buffer is a set-0 binding where the device binds a kernel's buffers, else reached
+        // at its device address.
+        let bound = usize::from(dev.profile().binds_kernel_buffers());
+        assert_eq!(pipe.layout.sets[0].bindings.len(), bound, "{stem}");
         assert_eq!(pipe.metal_info.max_total_threads_per_threadgroup, 64);
         assert_eq!(pipe.metal_info.thread_execution_width, 32);
         assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 0);
@@ -583,35 +586,25 @@ fn function_keys_cover_their_inputs() {
     assert_ne!(writes(&[(0, unorm)]), writes(&[(0, srgb)]));
     assert_ne!(writes(&[(0, unorm)]), writes(&[(0, device)]));
     assert_ne!(layer, writes(&[(0, device)]));
-    // So are the address-mode maps of constexpr-sampled slots, by slot and map; an empty set of
-    // maps (every ordinary texture's) keeps the key.
-    use crate::metal::sampler::AddressModeMap;
-    use crate::metal::SamplerAddressMode as M;
-    let maps = |entries: &[(u32, AddressModeMap)]| {
+    // So is how it writes a `BGR10_XR` or `BGRA10_XR` attachment, by attachment and format.
+    use crate::pipeline::lower_inputs::ExtendedUnormColor;
+    let unorm_colors = |entries: &[(u32, metal::PixelFormat)]| {
         let mut i = LoweringInputs::new();
-        i.address_maps = entries
+        i.extended_unorm_colors = entries
             .iter()
-            .map(|&(index, map)| {
-                let slot = crate::pipeline::sym::SlotRef {
-                    stage: crate::pipeline::sym::Stage::Vertex,
-                    class: crate::pipeline::sym::SlotClass::Texture,
-                    index,
-                };
-                (slot, map)
-            })
+            .map(|&(color, pf)| (color, ExtendedUnormColor::new(pf)))
             .collect();
         a.function_compile_key(&fd, &i)
     };
-    let edges = AddressModeMap::IDENTITY.with(M::Repeat, M::ClampToEdge);
-    let mirrored = AddressModeMap::IDENTITY.with(M::Repeat, M::MirrorRepeat);
-    assert_eq!(with_true, maps(&[]));
-    assert_ne!(with_true, maps(&[(0, edges)]));
-    assert_ne!(maps(&[(0, edges)]), maps(&[(1, edges)]));
-    assert_ne!(maps(&[(0, edges)]), maps(&[(0, mirrored)]));
+    let bgr10 = unorm_colors(&[(0, metal::PixelFormat::BGR10XR)]);
+    assert_ne!(with_true, bgr10);
+    assert_ne!(writes(&[(0, unorm)]), bgr10);
+    assert_ne!(bgr10, unorm_colors(&[(1, metal::PixelFormat::BGR10XR)]));
+    assert_ne!(bgr10, unorm_colors(&[(0, metal::PixelFormat::BGRA10XR)]));
 }
 
 /// A key without the emulated-simdgroups input and the later ones hashes the inputs as it did
-/// before those inputs existed, the derived `Debug` of the three earlier fields, so no cached
+/// before those inputs existed, the derived `Debug` of the two earlier fields, so no cached
 /// function of the common path changes key.
 #[test]
 fn the_inputs_encoding_is_the_earlier_derived_debug() {
@@ -634,7 +627,6 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
             StorageImageClass::Identity,
         ),
     );
-    full.psb_slots.insert(slot(SlotClass::Buffer, 4));
     for inputs in [LoweringInputs::new(), full] {
         let derived = format!("{inputs:?}");
         assert_eq!(
@@ -647,9 +639,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", multisampled: false", "")
                 .replace(", replay_bindings: false", "")
                 .replace(", merged_draws: false", "")
-                .replace(", srgb_textures: {}", "")
                 .replace(", srgb_storage: {}", "")
-                .replace(", texel_buffer_parts: {}", "")
                 .replace(", viewport_index_varying: false", "")
                 .replace(", max_call_stack_depth: None", "")
                 .replace(", open_cl_mode: false", "")
@@ -675,7 +665,6 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", kept_imageblock_bytes: None", "")
                 .replace(", depth_clamp_range: false", "")
                 .replace(", rotated_weights: false", "")
-                .replace(", swizzled_storage: {}", "")
                 .replace(", addressed_function_tables: false", "")
                 .replace(", unattached_colors: {}", "")
                 .replace(", sample_mask: None", "")
@@ -686,21 +675,24 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", alpha_in_red_colors: {}", "")
                 .replace(", rotated_factors: {}", "")
                 .replace(", threadgroup_size_matches_tile_size: false", "")
-                .replace(", address_maps: {}", "")
-                .replace(", cubic_samplers: {}", "")
                 .replace(", rotated_blends: {}", "")
-                .replace(", cross_class: {}", "")
                 .replace(", texture_write_rounding: TowardZero", "")
-                .replace(", anisotropic_samplers: {}", "")
-                .replace(", open_cl_lines: {}", "")
                 .replace(", uniform_varyings: {}", "")
+                .replace(", widened_varyings: {}", "")
                 .replace(", instanced_attributes: {}", "")
                 .replace(", object_payload: None", "")
                 .replace(", tessellation: None", "")
                 .replace(", region_viewports: false", "")
+                .replace(", depth_range_fold: false", "")
                 .replace(", push_base: 0", "")
                 .replace(", word_bound_buffers: {}", "")
-                .replace(", arrayed_fetches: {}", ""),
+                .replace(", arrayed_fetches: {}", "")
+                .replace(", extended_unorm_colors: {}", "")
+                .replace(", chroma_pairs: {}", "")
+                .replace(", chroma_handles: false", "")
+                .replace(", two_plane_slots: {}", "")
+                .replace(", two_plane_handles: false", "")
+                .replace(", input_attachments: {}", ""),
             "{derived}"
         );
     }
@@ -1465,8 +1457,7 @@ fn a_render_pipeline_requires_extended_dynamic_state_exactly_when_it_makes_one_d
     )));
     d.rasterization_enabled = false;
     let compile = |desc: &DeviceDescription| {
-        let dev =
-            Device::from_queries(desc.clone(), DevicePolicy::RESIDENT_TABLES).expect("device");
+        let dev = Device::from_queries(desc.clone()).expect("device");
         let pipe = dev
             .compile_render_pipeline(&d, &Budget::standard())
             .expect("render pipeline");
@@ -1564,8 +1555,7 @@ fn a_vertex_pipeline_makes_its_input_assembly_dynamic_exactly_with_both_extended
     )));
     d.rasterization_enabled = false;
     let compile = |desc: &DeviceDescription| {
-        let dev =
-            Device::from_queries(desc.clone(), DevicePolicy::RESIDENT_TABLES).expect("device");
+        let dev = Device::from_queries(desc.clone()).expect("device");
         dev.compile_render_pipeline(&d, &Budget::standard())
             .expect("render pipeline")
     };
@@ -1678,8 +1668,8 @@ fn a_framebuffer_fetch_pipeline_is_ordered_between_draws_on_every_device() {
             .function("fetch_ordered")
             .expect("fragment"),
     )));
-    let compile = |desc: &DeviceDescription, policy: DevicePolicy, d: &RenderPipelineDescriptor| {
-        let dev = Device::from_queries(desc.clone(), policy).expect("device");
+    let compile = |desc: &DeviceDescription, d: &RenderPipelineDescriptor| {
+        let dev = Device::from_queries(desc.clone()).expect("device");
         let pipe = dev.compile_render_pipeline(d, &Budget::standard())?;
         for s in &pipe.stages {
             l3(&s.spirv, &pipe.requirements, &dev);
@@ -1703,9 +1693,9 @@ fn a_framebuffer_fetch_pipeline_is_ordered_between_draws_on_every_device() {
     without.features.remove(&INTERLOCK);
     for desc in [&lavapipe, &without] {
         for pd in [&d, &blended, &grouped] {
-            let pipe = compile(desc, DevicePolicy::RESIDENT_TABLES, pd).expect("unordered");
+            let pipe = compile(desc, pd).expect("unordered");
             assert!(unordered(&pipe));
-            assert_eq!(pipe.graphics.input_attachments.len(), 1);
+            assert_eq!(crate::pipeline::testing::fetched_colors(&pipe), [0]);
             for f in [ORDERED, INTERLOCK] {
                 assert!(!pipe.requirements.features.contains(&f), "{f:?}");
             }
@@ -1722,7 +1712,6 @@ fn a_framebuffer_fetch_pipeline_is_ordered_between_draws_on_every_device() {
 #[test]
 fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_class() {
     use crate::device::requirements::VkFeature;
-    use crate::device::{HandleDomain, PointerDomain};
     use crate::error::MetalAnswer;
     use crate::pipeline::sym::{PushField, SampledType, Stage};
     use crate::pipeline::{PrecisionNote, RenderPipeline};
@@ -1748,12 +1737,7 @@ fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_cla
     without
         .features
         .remove(&VkFeature::FragmentShaderPixelInterlock);
-    let policy = DevicePolicy {
-        pointer_domain: PointerDomain::Identity,
-        handle_domain: HandleDomain::Identity,
-        ..DevicePolicy::RESIDENT_TABLES
-    };
-    let dev = Device::from_queries(without, policy).expect("device");
+    let dev = Device::from_queries(without).expect("device");
     let compile =
         |d: &RenderPipelineDescriptor| dev.compile_render_pipeline(d, &Budget::standard());
     let fetched = |pipe: &RenderPipeline| -> Vec<PushField> {
@@ -1792,10 +1776,6 @@ fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_cla
             "{fragment} {format:?}: the element pushed for attachment 0, of its class"
         );
         assert!(
-            pipe.graphics.input_attachments.is_empty(),
-            "{fragment} {format:?}"
-        );
-        assert!(
             (pipe.layout.sets.iter())
                 .filter(|s| s.set == 0)
                 .all(|s| s.bindings.is_empty()),
@@ -1828,6 +1808,62 @@ fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_cla
     }
 }
 
+/// A colour the fragment function reads and never writes reaches no input attachment: `fetch_blend` reads its colour 2 through the element pushed for it
+/// (`PushField::FetchedColor`). An `A8Unorm` attachment there, held in red on lavapipe (no
+/// `A8_UNORM` image), links: the element's view presents Metal's `(0, 0, 0, a)`, which the
+/// function reads with no alpha-in-red conversion and records in no alpha-in-red set, so link's
+/// set and the function's agree. (Before, the function converted and recorded it, link's set left
+/// it out, and the pipeline was refused `NeedsInput(ColorWrites)`.)
+#[test]
+fn an_identity_fetch_of_an_alpha_held_in_red_reads_through_the_view() {
+    use crate::device::requirements::VkFeature;
+    use crate::pipeline::sym::{PushField, SampledType, Stage};
+    let (Some(io), Some(fetch)) = (fixture("stage_io"), fixture("fragment_fetch")) else {
+        return;
+    };
+    let function = |bytes: &[u8], name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            (Library::from_air(bytes).expect("library").function(name)).expect(name),
+        ))
+    };
+    let mut without = description("lavapipe");
+    without
+        .features
+        .remove(&VkFeature::FragmentShaderPixelInterlock);
+    let dev = Device::from_queries(without).expect("device");
+    assert!(
+        metal::format::alpha_in_red(metal::PixelFormat::A8Unorm, dev.profile()),
+        "lavapipe's profile holds an A8_UNORM image"
+    );
+    let mut d = RenderPipelineDescriptor::new(function(&io, "stage_io_vertex_position"));
+    d.fragment = Some(function(&fetch, "fetch_blend"));
+    let formats = [
+        metal::PixelFormat::RGBA16Float,
+        metal::PixelFormat::RGBA32Uint,
+        metal::PixelFormat::A8Unorm,
+    ];
+    for (i, format) in formats.into_iter().enumerate() {
+        d.color_attachments[i] = Some(ColorAttachmentDescriptor::new(format));
+    }
+    let pipe = (dev.compile_render_pipeline(&d, &Budget::standard()))
+        .unwrap_or_else(|e| panic!("fetch_blend with an A8Unorm colour 2: {e:?}"));
+    let fetched: Vec<PushField> = (pipe.interface.push.iter())
+        .filter(|p| p.stage == Stage::Fragment)
+        .flat_map(|p| p.fields.iter().map(|f| f.field))
+        .filter(|f| matches!(f, PushField::FetchedColor { .. }))
+        .collect();
+    assert!(
+        fetched.contains(&PushField::FetchedColor {
+            color: 2,
+            texels: SampledType::Float
+        }),
+        "{fetched:?}"
+    );
+    for s in &pipe.stages {
+        l3(&s.spirv, &pipe.requirements, &dev);
+    }
+}
+
 /// The SPIR-V `OpTypeImage`s of `words` as `(dim, arrayed, ms)` operand triples, and whether a
 /// variable is decorated `BuiltIn SampleId`.
 fn images_and_sample_id(words: &[u32]) -> (Vec<(u32, u32, u32)>, bool) {
@@ -1854,16 +1890,15 @@ fn images_and_sample_id(words: &[u32]) -> (Vec<(u32, u32, u32)>, bool) {
 /// Metal runs a function that reads a color attachment of a multisampled pass once per covered
 /// sample, reading its own sample. Compiled for a pipeline of 4 samples, the fragment reads each
 /// color at its `SampleId` (which runs it once per covered sample under sample shading) through a
-/// multisampled `SubpassData` image, unordered within a draw (noted). Where the device lacks
-/// sample-rate shading, the
-/// refusal names it; `[[sample_mask]]` in is the pixel's coverage, which no device gives a
-/// per-sample invocation. One sample compiles as before: no `SampleId`, a single-sample image.
+/// multisampled 2D element of the sampled-texture array (`lower::fragment::color`), unordered
+/// within a draw (noted). Where the device lacks sample-rate shading, the refusal names it;
+/// `[[sample_mask]]` in is the pixel's coverage, which no device gives a per-sample invocation. One sample compiles as before: no `SampleId`, a single-sample 2D image.
 #[test]
 fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
     use crate::device::requirements::VkFeature;
     use crate::error::Capability;
     use crate::pipeline::{PrecisionNote, RenderPipeline};
-    const SUBPASS_DATA: u32 = 6;
+    const DIM_2D: u32 = 1;
     let (Some(io), Some(blend), Some(ms)) = (
         fixture("stage_io"),
         fixture("exf_fetch_blend"),
@@ -1891,8 +1926,7 @@ fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
         d
     };
     let compile = |desc: &DeviceDescription, d: &RenderPipelineDescriptor| {
-        let dev =
-            Device::from_queries(desc.clone(), DevicePolicy::RESIDENT_TABLES).expect("device");
+        let dev = Device::from_queries(desc.clone()).expect("device");
         let pipe = dev.compile_render_pipeline(d, &Budget::standard())?;
         for s in &pipe.stages {
             l3(&s.spirv, &pipe.requirements, &dev);
@@ -1912,12 +1946,12 @@ fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
             .contains(&PrecisionNote::UnorderedFetchWithinDraw)
     };
 
-    // The input attachment's own sample, ordered between draws alone.
+    // The fetched color's own sample, ordered between draws alone.
     let lavapipe = description("lavapipe");
     {
         let desc = &lavapipe;
         let pipe = compile(desc, &descriptor(&blend, "exf_fetch_blend", 4)).expect("four");
-        assert_eq!(pipe.graphics.input_attachments.len(), 1);
+        assert_eq!(crate::pipeline::testing::fetched_colors(&pipe), [0]);
         assert!(unordered(&pipe));
         assert_eq!(
             pipe.graphics.rasterization_samples,
@@ -1929,12 +1963,12 @@ fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
             .contains(&VkFeature::SampleRateShading));
         assert_eq!(
             images_and_sample_id(&fragment_words(&pipe)),
-            (vec![(SUBPASS_DATA, 0, 1)], true)
+            (vec![(DIM_2D, 0, 1)], true)
         );
         let one = compile(desc, &descriptor(&blend, "exf_fetch_blend", 1)).expect("one");
         assert_eq!(
             images_and_sample_id(&fragment_words(&one)),
-            (vec![(SUBPASS_DATA, 0, 0)], false)
+            (vec![(DIM_2D, 0, 0)], false)
         );
         // The returned mask and alpha to coverage stay the fixed function's.
         compile(desc, &descriptor(&ms, "msf_fetch_mask_out", 4)).expect("mask out");
@@ -2001,8 +2035,7 @@ fn a_render_pipeline_requires_the_blend_features_its_attachments_need() {
         d
     };
     let compile = |desc: &DeviceDescription, d: &RenderPipelineDescriptor| {
-        let dev =
-            Device::from_queries(desc.clone(), DevicePolicy::RESIDENT_TABLES).expect("device");
+        let dev = Device::from_queries(desc.clone()).expect("device");
         let pipe = dev.compile_render_pipeline(d, &Budget::standard())?;
         let enables = desc
             .required_enables(&pipe.requirements)
@@ -2076,15 +2109,17 @@ fn a_render_pipeline_requires_the_blend_features_its_attachments_need() {
     // Refused at attachment 2, whose state differs from attachment 0's.
     let at_2 = crate::error::Location::render_pipeline()
         .with_attachment(crate::error::Attachment::Color(2));
+    // The refusal names attachment 2's pixel format.
+    let mut refused = Unsupported::needs(
+        Feature::IndependentBlending,
+        Capability::Feature(INDEPENDENT),
+    )
+    .at(at_2);
+    refused.attachment_format = d.color_attachments[2].as_ref().map(|a| a.pixel_format);
+    assert!(refused.attachment_format.is_some());
     assert_eq!(
         compile(&floor, &d).unwrap_err(),
-        Error::Unsupported(
-            Unsupported::needs(
-                Feature::IndependentBlending,
-                Capability::Feature(INDEPENDENT)
-            )
-            .at(at_2)
-        )
+        Error::Unsupported(refused)
     );
 
     // Dual-source blending: required exactly when a factor reads the second output.
@@ -2190,6 +2225,12 @@ fn a_vertex_key_projects_the_attributes_it_reads() {
                 Feature::Lowering(crate::error::LowerFamily::StageIo)
             );
             assert_eq!(u.needs, Needs::NotImplemented);
+            assert_eq!(
+                u.cause,
+                Some(crate::error::Cause::StageIo(
+                    crate::error::StageIoCause::AttributeClass
+                ))
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2265,15 +2306,12 @@ fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// A render pipeline whose vertex and fragment stages both carry constant data compiles (before,
-/// one blob per pipeline refused it), each stage module carries its own blob, the layout binds one
-/// `ConstantBlob` per stage, and the pipeline round-trips through its cache encoding.
+/// A render pipeline whose vertex and fragment stages both carry constant data compiles, each
+/// stage's module holding its own blob, and the pipeline round-trips through its cache encoding.
 #[test]
 fn each_stage_carries_its_own_constant_blob() {
     use crate::cache::PipelineArtifact;
     use crate::pipeline::artifact::RenderPipeline;
-    use crate::pipeline::layout::BindingSource;
-    use crate::pipeline::sym::{Stage, SyntheticBinding};
 
     let Some(bc) = assemble_text("stage_blobs", STAGE_BLOBS) else {
         return;
@@ -2296,33 +2334,6 @@ fn each_stage_carries_its_own_constant_blob() {
             .compile_render_pipeline(&d, &Budget::standard())
             .expect(stem);
         assert_eq!(pipe.stages.len(), 2, "{stem}");
-        assert_eq!(
-            pipe.stages[0].constant_blob.as_deref(),
-            Some(&[1u8, 2, 3, 4][..]),
-            "{stem}: vertex blob"
-        );
-        assert_eq!(
-            pipe.stages[1].constant_blob.as_deref(),
-            Some(&[5u8, 6, 7, 8, 9, 10, 11, 12][..]),
-            "{stem}: fragment blob"
-        );
-        let mut blob_stages: Vec<Stage> = pipe
-            .layout
-            .sets
-            .iter()
-            .flat_map(|s| &s.bindings)
-            .filter_map(|b| match b.source {
-                BindingSource::Synthetic {
-                    stage,
-                    binding: SyntheticBinding::ConstantBlob,
-                } => Some(stage),
-                _ => None,
-            })
-            .collect();
-        blob_stages.sort();
-        let mut expected = vec![Stage::Vertex, Stage::Fragment];
-        expected.sort();
-        assert_eq!(blob_stages, expected, "{stem}");
         for s in &pipe.stages {
             l3(&s.spirv, &pipe.requirements, &dev);
         }
@@ -2426,7 +2437,7 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
     };
     // Every pipeline that compiles requires only what its device enabled.
     let compile = |desc: &DeviceDescription, d: &RenderPipelineDescriptor| {
-        let dev = Device::from_queries(desc.clone(), DevicePolicy::default()).expect("device");
+        let dev = Device::from_queries(desc.clone()).expect("device");
         dev.compile_render_pipeline(d, &Budget::standard())
             .map(|p| {
                 assert_eq!(dev.profile().check(&p.requirements), Ok(()));
@@ -2516,8 +2527,7 @@ fn a_render_pipeline_requires_its_framebuffer_sample_counts() {
         ),
     ] {
         d.raster_sample_count = count;
-        let dev = Device::from_queries(description("lavapipe"), DevicePolicy::RESIDENT_TABLES)
-            .expect("device");
+        let dev = Device::from_queries(description("lavapipe")).expect("device");
         let pipe = dev
             .compile_render_pipeline(&d, &Budget::standard())
             .expect("lavapipe");
@@ -2543,14 +2553,28 @@ fn a_render_pipeline_requires_its_framebuffer_sample_counts() {
 /// (`spirv::requirements::own_pixel`): owned fixture `tob_renders`'s `tob_read`
 /// (`t.read(uint2(in.position.xy))`) on every profile, whether the device's robustness returns
 /// Metal's out-of-bounds texel or the shader clamps the read (the runtime's floor without
-/// `robustImageAccess2`, a device below that floor); not `tob_sample` (a sample at the pixel's
-/// center), `tob_read_buffer` (a texture buffer's texel by arithmetic), nor `tob_solid`, which
-/// reads no texture.
+/// `robustImageAccess2`, a device below that floor), where the slot's image is its element of a
+/// set-1 array at its pushed resource ID; not `tob_sample` (a sample at the pixel's center), `tob_read_buffer` (a texture buffer's
+/// texel by arithmetic), nor `tob_solid`, which reads no texture. The same where the function
+/// pushes more than one field, so its pushed fields end with a tail and each resource ID is the
+/// tail's fold of its member (`lower::push::fold_never_pushed`): owned fixture `own_pixel_tail`'s
+/// `opt_read_tinted` (the read beside a constant buffer) and `opt_read_two` (two textures read
+/// so) on every profile, and of `opt_read_and_first` only the texture it reads at its own pixel,
+/// not the one it reads at its first texel.
 #[test]
 fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
     use crate::device::requirements::VkFeature;
     let Some(bc) = fixture("tob_renders") else {
         return;
+    };
+    let tail = crate::pipeline::testing::fixtures_dir().join("own_pixel_tail/own_pixel_tail.ll");
+    let tail = match llvm_assemble(&tail) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected own_pixel_tail.ll: {why}"),
     };
     let mut checks = std::collections::BTreeSet::new();
     let mut profiles: Vec<(&str, crate::device::profile::DeviceProfile)> = [
@@ -2562,29 +2586,34 @@ fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
         "runtime-floor",
     ]
     .map(|stem| {
-        let p = crate::pipeline::testing::profile(stem, DevicePolicy::RESIDENT_TABLES)
-            .expect("profile");
+        let p = crate::pipeline::testing::profile(stem).expect("profile");
         (stem, p)
     })
     .into();
     let clamped = crate::pipeline::testing::profile_without(
         "runtime-floor",
         &[VkFeature::RobustImageAccess2],
-        DevicePolicy::RESIDENT_TABLES,
     )
     .expect("profile");
     profiles.push(("runtime-floor without robustImageAccess2", clamped));
     for (stem, p) in profiles {
         checks.insert(crate::memory::contain::device_reads_texels(&p, false));
-        for (entry, own) in [
-            ("tob_read", &[0u32][..]),
-            ("tob_sample", &[]),
-            ("tob_read_buffer", &[]),
-            ("tob_solid", &[]),
+        for (module, entry, own) in [
+            (&bc, "tob_read", &[0u32][..]),
+            (&bc, "tob_sample", &[]),
+            (&bc, "tob_read_buffer", &[]),
+            (&bc, "tob_solid", &[]),
+            (&tail, "opt_read_tinted", &[0]),
+            (&tail, "opt_read_two", &[0, 1]),
+            (&tail, "opt_read_and_first", &[0]),
         ] {
-            let a = crate::pipeline::testing::compile(&bc, entry, &p)
+            let a = crate::pipeline::testing::compile(module, entry, &p)
                 .unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
             assert_eq!(a.interface.own_pixel_textures, own, "{stem} {entry}");
+            if std::ptr::eq(module, &tail) {
+                let field = crate::lower::push::tail(&a.interface.push);
+                assert!(field.is_some(), "{stem} {entry}: a tail");
+            }
         }
     }
     assert_eq!(checks.len(), 2, "both read checks");
@@ -2593,13 +2622,10 @@ fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
 /// The interface states whether the function writes memory another invocation or a later command
 /// can read: a buffer store, an image write (through an argument buffer's handle too), in a
 /// fragment function or a kernel alike; a function that only reads does not, nor does one that only
-/// reads through a pointer it loads (`WIDE_READ`), whose accesses count resident misses in the
-/// `ExecutionStatus` buffer: those words are the product's (`spirv::requirements::writes`'s
-/// `the_status_words_are_not_the_functions_writes`).
+/// reads through a pointer it loads (`WIDE_READ`).
 #[test]
 fn the_interface_states_whether_the_function_writes_memory() {
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     for (stem, entry, writes) in [
         ("a3_rog_buffer_rmw", "a3_rog_buffer_rmw", true),
         ("fragment_rog", "rog_loop", true),
@@ -2620,13 +2646,6 @@ fn the_interface_states_whether_the_function_writes_memory() {
     };
     let a = crate::pipeline::testing::compile(&bc, "wide_read_fragment", &p)
         .unwrap_or_else(|e| panic!("wide_read_fragment: {e}"));
-    // The miss count reaches the status buffer through its pushed address.
-    assert!(a
-        .interface
-        .push
-        .fields
-        .iter()
-        .any(|f| f.field == crate::pipeline::sym::PushField::ExecutionStatusAddress));
     assert!(!a.interface.writes_memory);
 }
 
@@ -2655,8 +2674,7 @@ fn effects_kernel(name: &str, body: &str, extra: &str) -> String {
 /// through the pointer it is passed, write memory.
 #[test]
 fn a_compute_pipeline_states_whether_its_kernel_writes_memory() {
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     let callee = "define void @put(ptr addrspace(1) noundef %p, i32 noundef %v) #0 {\nentry:\n  store i32 %v, ptr addrspace(1) %p, align 4\n  ret void\n}\n\nattributes #0 = { noinline }\n\n";
     for (name, body, extra, writes) in [
         ("bare_return", "  ret void\n", "", false),
@@ -2709,8 +2727,7 @@ fn a_compute_pipeline_states_whether_its_kernel_writes_memory() {
 /// one of its stages does.
 #[test]
 fn the_interface_states_whether_the_function_takes_a_command_buffer() {
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     let dirs = [crate::pipeline::testing::fixtures_dir(), engine_dir()];
     for (dir, stem, entry, reaches) in [
         (
@@ -2756,8 +2773,7 @@ fn the_interface_states_whether_the_function_takes_a_command_buffer() {
 #[test]
 fn the_interface_states_what_the_function_may_write_into_command_buffers() {
     use crate::pipeline::interface::CommandWrites as W;
-    let p =
-        crate::pipeline::testing::profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     for (fixture, entry, operations, primitive_types, kinds) in [
         (
             "icb_merged_indexed",
@@ -2803,8 +2819,7 @@ fn the_interface_states_what_the_function_may_write_into_command_buffers() {
 /// stage where the function writes.
 #[test]
 fn the_interface_states_whether_the_function_writes_textures() {
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     for (stem, entry, writes) in [
         ("fragment_rog", "rog_texture", true),
         ("handles", "argument_buffer_array_write", true),
@@ -2851,8 +2866,7 @@ fn the_interface_states_whether_the_function_writes_textures() {
 /// (`abt_frag_sample`). A standalone kernel's pipeline states its function's.
 #[test]
 fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     for (stem, entry, reads, writes, storage) in [
         ("handles", "select_read", false, false, false),
         ("handles", "select_null_write", false, false, false),
@@ -2951,8 +2965,7 @@ fn a_sample_rate_point_coordinate_is_noted_under_multisampling() {
 
 /// A vertex function over a two-triangle strip with a center varying `uv`, and a fragment
 /// function that loads `root->next` (a `device uint *` member of its `device Node *` buffer)
-/// and reads through it beside `uv`, writing nothing. Every access through the loaded pointer
-/// counts a resident miss in the `ExecutionStatus` buffer under the resident-table domains.
+/// and reads through it beside `uv`, writing nothing.
 const WIDE_READ: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v28-apple-macosx26.0.0"
 
@@ -3008,10 +3021,8 @@ entry:
 "#;
 
 /// A multisampled render pipeline whose fragment function only reads through a pointer it loads
-/// from a buffer (`WIDE_READ`) does not write memory: the resident-miss count its access keeps in
-/// the `ExecutionStatus` buffer is the product's write, not the function's, so its fragment stage
-/// records nothing of its runs (`PrecisionNote::DeviceFragmentRuns`) and compiles on moltenvk-m3 as
-/// on lavapipe.
+/// from a buffer (`WIDE_READ`) does not write memory, so its fragment stage records nothing of its
+/// runs (`PrecisionNote::DeviceFragmentRuns`) and compiles on moltenvk-m3 as on lavapipe.
 #[test]
 fn a_fragment_reading_through_a_loaded_pointer_writes_no_memory() {
     let Some(bc) = assemble_text("wide_read", WIDE_READ) else {
@@ -3049,13 +3060,19 @@ fn a_fragment_reading_through_a_loaded_pointer_writes_no_memory() {
 #[test]
 fn a_replay_variant_under_the_identity_domains_is_refused_typed() {
     use crate::cache::VariantKey;
-    let dev =
-        Device::from_queries(description("moltenvk-m3"), DevicePolicy::default()).expect("device");
+    let dev = Device::from_queries(description("moltenvk-m3")).expect("device");
     let refused = |what: &str, e: Error| match e {
         Error::Unsupported(u) => {
             assert_eq!(
                 (u.feature, u.needs),
                 (Feature::IdentityDomains, Needs::NotImplemented),
+                "{what}"
+            );
+            assert_eq!(
+                u.cause,
+                Some(crate::error::Cause::Identity(
+                    crate::error::IdentityCause::EncoderValue
+                )),
                 "{what}"
             );
             assert_eq!(

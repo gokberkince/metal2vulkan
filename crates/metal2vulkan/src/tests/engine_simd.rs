@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use crate::air::error::IntrinsicError;
 use crate::device::requirements::{StageCreateFlag, VkExtension, VkFeature, VkLimit, VkProperty};
 use crate::device::subgroup::{self, OpBits, SimdClass, SubgroupRequirement, Tier};
-use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
+use crate::device::{Device, DeviceDescription, DeviceProfile};
 use crate::error::{Error, Feature, InputErrorKind};
 use crate::lower::dispatch::LocalSizeForm;
 use crate::lower::select::Plan;
@@ -26,8 +26,8 @@ use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
 use crate::pipeline::testing::{
-    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, profile, typed_module,
-    AssembleError, Scratch,
+    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text,
+    profile, typed_module, AssembleError, Scratch,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
@@ -53,31 +53,14 @@ pub(super) fn wave64() -> DeviceProfile {
     let narrowed = text.replace("\"minSubgroupSize\": 32", "\"minSubgroupSize\": 64");
     assert_ne!(narrowed, text, "the description names minSubgroupSize");
     let desc = DeviceDescription::from_khronos_json(&narrowed, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone()
 }
 
-/// The committed `moltenvk-m3` description without `shaderInt64`: a 64-bit ballot is held as two
-/// words.
-fn moltenvk_without_int64() -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(&path).expect("read the MoltenVK description");
-    let cleared = text.replace("\"shaderInt64\": true", "\"shaderInt64\": false");
-    assert_ne!(cleared, text, "the description names shaderInt64");
-    let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
-        .expect("device")
-        .profile()
-        .clone();
-    assert!(!p.fields().leaf.int64);
-    p
-}
-
 fn moltenvk() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::RESIDENT_TABLES).expect("profile")
+    profile("moltenvk-m3").expect("profile")
 }
 
 /// Every word of buffer 0 after one workgroup of local size `local` ran `m` (planned as `plan`)
@@ -91,7 +74,8 @@ fn run_all(plan: &Plan, m: &TypedModule, local: [u32; 3], lanes: SubgroupSize) -
         assert!(matches!(f.loc, PushLoc::Push { .. }), "{f:?}");
         // A zero residual: buffer 0 is bound at its start.
         assert!(
-            matches!(f.field, PushField::SlotBindOffset(_)),
+            super::identity_harness::fills(f.field)
+                || matches!(f.field, PushField::SlotBindOffset(_)),
             "unexpected push field {f:?}"
         );
     }
@@ -108,6 +92,7 @@ fn run_all(plan: &Plan, m: &TypedModule, local: [u32; 3], lanes: SubgroupSize) -
         push,
         spec,
     };
+    let res = super::identity_harness::bind(m, res, &BTreeMap::new());
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -334,17 +319,6 @@ fn simd_kernels_run_direct_at_32_lanes() {
     );
 }
 
-/// Without `shaderInt64` every kernel (the 64-bit ballot as two words) computes the same.
-#[test]
-fn simd_kernels_run_without_int64() {
-    run_kernels(
-        &moltenvk_without_int64(),
-        Tier::Direct,
-        SubgroupSize::W32,
-        &[[32, 1, 1], [64, 1, 1]],
-    );
-}
-
 /// The committed `moltenvk-m3` description without Vulkan's quad class in any stage.
 fn moltenvk_without_quads() -> DeviceProfile {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -353,7 +327,7 @@ fn moltenvk_without_quads() -> DeviceProfile {
     let cleared = text.replace("\"VK_SUBGROUP_FEATURE_QUAD_BIT\",", "");
     assert_ne!(cleared, text, "the description lists the quad class");
     let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -537,12 +511,6 @@ fn simd_kernels_compile_or_refuse_with_the_tier() {
                         emulated += 1;
                     }
                 }
-                Err(Error::Unsupported(u)) => match u.feature {
-                    // A value the profile cannot hold (the ballot's 64-bit result) is refused
-                    // while selecting, before the tier.
-                    Feature::Int64Arithmetic => {}
-                    _ => panic!("{stem} {kernel}: {u:?}"),
-                },
                 Err(e) => panic!("{stem} {kernel}: {e}"),
             }
         }
@@ -656,7 +624,7 @@ fn a_device_that_cannot_pin_the_stage_refuses_a_pinned_kernel() {
     );
     let nvk = |text: &str| {
         let desc = DeviceDescription::from_khronos_json(text, None).expect("description");
-        Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+        Device::from_queries(desc)
             .expect("device")
             .profile()
             .clone()
@@ -694,7 +662,7 @@ fn reconvergence_follows_the_profile() {
     assert_eq!(a.reconvergence, Reconvergence::Guaranteed);
     assert!(!a.precision.contains(&PrecisionNote::DeviceReconvergence));
 
-    let pascal = profile("nvidia-pascal-linux", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let pascal = profile("nvidia-pascal-linux").expect("profile");
     let sg = pascal.fields().subgroup;
     assert!(!sg.maximal_reconvergence && !sg.uniform_control_flow);
     let a = compile(&bc, "simd_vote_k", &pascal).expect("compile");
@@ -708,17 +676,449 @@ fn reconvergence_follows_the_profile() {
     assert!(a.precision.contains(&PrecisionNote::DeviceReconvergence));
 }
 
-/// Float sums record the device's association order.
+/// A `float` sum records the device's association order; a `half` sum, Metal's tree on every
+/// tier, and an integer operation record none.
 #[test]
 fn float_sums_record_their_precision() {
     let Some(bc) = assemble("simd_ops") else {
         return;
     };
     let p = moltenvk();
-    let a = compile(&bc, "simd_half_sum_k", &p).expect("compile");
+    let a = compile(&bc, "simd_sum_k", &p).expect("compile");
     assert!(a.precision.contains(&PrecisionNote::ReductionOrder));
-    let a = compile(&bc, "simd_xor_k", &p).expect("compile");
-    assert!(!a.precision.contains(&PrecisionNote::ReductionOrder));
+    for kernel in ["simd_half_sum_k", "simd_xor_k"] {
+        let a = compile(&bc, kernel, &p).expect("compile");
+        assert!(
+            !a.precision.contains(&PrecisionNote::ReductionOrder),
+            "{kernel}"
+        );
+    }
+}
+
+/// Metal's `half` simdgroup sums and products (`metal2vulkan_devtools::half_simd_reductions`,
+/// measured on an M3 Max) are a tree of rounded `half` operations, in a block every lane executes
+/// and over a mask of lanes, and each subgroup tier computes them: the `Direct` tier at 32 lanes
+/// (with the quad class, its first two rounds quad swaps, and without it, shuffle-xors) and the
+/// `Cluster32` tier at 64, on the CPU interpreter; the tree held in `f32` (MoltenVK's and the
+/// wave64 profile) and at 16 bits under the 16-bit float controls (NVIDIA's Linux profile). Every
+/// lane takes part in the full kernel's block (rounds 1 and 2 by quad swaps where the stage takes
+/// quad instructions); the masked kernel's rounds read each block's first live lane by the ballot
+/// (`group::tree_fold`).
+#[test]
+fn half_simd_sums_and_products_are_metals_trees() {
+    use metal2vulkan_devtools::half_simd_reductions::{self as h, FULL, MASKED, THREADS};
+    let bc = match llvm_assemble_text(&h::module()) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the half reductions: {why}"),
+    };
+    let cases: [(&str, u32, fn(u32) -> u32); 2] =
+        [(FULL, THREADS, h::full), (MASKED, 3 * THREADS, h::masked)];
+    let nvidia = profile("nvidia-rtx50-linux").expect("profile");
+    assert!(crate::lower::arith::narrow::half_controls(&nvidia));
+    for (p, lanes) in [
+        (moltenvk(), SubgroupSize::W32),
+        (moltenvk_without_quads(), SubgroupSize::W32),
+        (wave64(), SubgroupSize::W64),
+        (nvidia, SubgroupSize::W32),
+    ] {
+        for (kernel, n, want) in cases {
+            let (plan, m) = typed_module(&bc, kernel, &p).expect("typed module");
+            let got = run_all(&plan, &m, [n, 1, 1], lanes);
+            for (t, w) in (0u32..).zip(&got) {
+                assert_eq!(
+                    *w,
+                    want(t),
+                    "{kernel} thread {t} at {lanes:?}: {w:#010x}, Metal {:#010x}",
+                    want(t)
+                );
+            }
+        }
+    }
+}
+
+/// The simdgroup prefix operations a [`prefix_module`] kernel computes: its name stem, the AIR
+/// operation, and whether it is exclusive and a product.
+const PREFIXES: [(&str, &str, bool, bool); 4] = [
+    ("inclusive_sum", "simd_prefix_inclusive_sum", false, false),
+    ("exclusive_sum", "simd_prefix_exclusive_sum", true, false),
+    (
+        "inclusive_product",
+        "simd_prefix_inclusive_product",
+        false,
+        true,
+    ),
+    (
+        "exclusive_product",
+        "simd_prefix_exclusive_product",
+        true,
+        true,
+    ),
+];
+
+/// The `float` operand of thread `t` (of 256) for a prefix sum (`product` false): mixed signs and
+/// exponents from `2^-8` to `2^8`, so the association of the additions changes the bits; for a
+/// prefix product, magnitudes in `[0.75, 1.5)` of mixed signs.
+fn prefix_operand(t: u32, product: bool) -> f32 {
+    let h = t.wrapping_mul(0x9e37_79b9) ^ (t >> 3).wrapping_mul(0x85eb_ca6b);
+    let mantissa = 1.0 + (h & 0x7f_ffff) as f32 / (1u32 << 23) as f32;
+    let sign = if h & 0x8000_0000 == 0 { 1.0 } else { -1.0 };
+    if product {
+        sign * mantissa * 0.75
+    } else {
+        sign * mantissa * 2f32.powi(((h >> 23) % 17) as i32 - 8)
+    }
+}
+
+/// A module of eight kernels, one per [`PREFIXES`] operation on `float` and on `half` operands,
+/// each named `prefix_<format>_<stem>`: thread `t` of one threadgroup (every lane of its
+/// simdgroup taking part) writes the operation's bits of its operand, a `float`
+/// ([`prefix_operand`]) or `half_simd_reductions`' `half` operand table entry `t`.
+fn prefix_module() -> String {
+    use metal2vulkan_devtools::half_simd_reductions::{PRODUCT_OPERANDS, SUM_OPERANDS};
+    let floats = |product: bool| {
+        let cells: Vec<String> = (0..256)
+            .map(|t| {
+                format!(
+                    "float 0x{:016X}",
+                    f64::from(prefix_operand(t, product)).to_bits()
+                )
+            })
+            .collect();
+        format!("[256 x float] [{}]", cells.join(", "))
+    };
+    let halves = |table: &[[u16; 32]; 8]| {
+        let cells: Vec<String> = table
+            .iter()
+            .flatten()
+            .map(|h| format!("half 0xH{h:04X}"))
+            .collect();
+        format!("[256 x half] [{}]", cells.join(", "))
+    };
+    let mut text = format!(
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+target triple = \"air64_v28-apple-macosx26.0.0\"\n\n\
+@float_sums = internal addrspace(2) constant {}, align 4\n\
+@float_products = internal addrspace(2) constant {}, align 4\n\
+@half_sums = internal addrspace(2) constant {}, align 2\n\
+@half_products = internal addrspace(2) constant {}, align 2\n\n",
+        floats(false),
+        floats(true),
+        halves(&SUM_OPERANDS),
+        halves(&PRODUCT_OPERANDS),
+    );
+    let mut kernels = Vec::new();
+    for (format, ty, bits, suffix, align) in [
+        ("float", "float", "i32", "f32", 4),
+        ("half", "half", "i16", "f16", 2),
+    ] {
+        for (stem, op, _, product) in PREFIXES {
+            let name = format!("prefix_{format}_{stem}");
+            let table = format!("{format}_{}", if product { "products" } else { "sums" });
+            let (widen, word) = if bits == "i16" {
+                ("  %w = zext i16 %b to i32\n", "w")
+            } else {
+                ("", "b")
+            };
+            text.push_str(&format!(
+                "define void @{name}(ptr addrspace(1) noundef \"air-buffer-no-alias\" %out, i32 noundef %t) #0 {{\n\
+  %i = zext i32 %t to i64\n\
+  %px = getelementptr inbounds [256 x {ty}], ptr addrspace(2) @{table}, i64 0, i64 %i\n\
+  %x = load {ty}, ptr addrspace(2) %px, align {align}\n\
+  %r = tail call {ty} @air.{op}.{suffix}({ty} %x) #1\n\
+  %b = bitcast {ty} %r to {bits}\n\
+{widen}\
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i\n\
+  store i32 %{word}, ptr addrspace(1) %o, align 4\n\
+  ret void\n\
+}}\n\n\
+declare {ty} @air.{op}.{suffix}({ty}) #1\n\n"
+            ));
+            kernels.push(name);
+        }
+    }
+    let first = 20;
+    let entries: Vec<String> = (0..kernels.len())
+        .map(|k| format!("!{}", first + k))
+        .collect();
+    text.push_str(&format!(
+        "attributes #0 = {{ convergent mustprogress nounwind willreturn }}\n\
+attributes #1 = {{ convergent mustprogress nounwind willreturn }}\n\n\
+!llvm.module.flags = !{{!0, !1, !2, !3, !4, !5, !6, !7, !8}}\n\
+!air.kernel = !{{{}}}\n\
+!air.version = !{{!13}}\n\
+!air.language_version = !{{!14}}\n\n\
+!0 = !{{i32 2, !\"SDK Version\", [2 x i32] [i32 26, i32 5]}}\n\
+!1 = !{{i32 1, !\"wchar_size\", i32 4}}\n\
+!2 = !{{i32 7, !\"frame-pointer\", i32 2}}\n\
+!3 = !{{i32 7, !\"air.max_device_buffers\", i32 31}}\n\
+!4 = !{{i32 7, !\"air.max_constant_buffers\", i32 31}}\n\
+!5 = !{{i32 7, !\"air.max_threadgroup_buffers\", i32 31}}\n\
+!6 = !{{i32 7, !\"air.max_textures\", i32 128}}\n\
+!7 = !{{i32 7, !\"air.max_read_write_textures\", i32 8}}\n\
+!8 = !{{i32 7, !\"air.max_samplers\", i32 16}}\n\
+!9 = !{{}}\n\
+!10 = !{{!11, !12}}\n\
+!11 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"out\"}}\n\
+!12 = !{{i32 1, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"t\"}}\n\
+!13 = !{{i32 2, i32 8, i32 0}}\n\
+!14 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n",
+        entries.join(", ")
+    ));
+    for (k, name) in kernels.iter().enumerate() {
+        text.push_str(&format!("!{} = !{{ptr @{name}, !9, !10}}\n", first + k));
+    }
+    text
+}
+
+/// F4's simdgroup prefix tree over the 32 operands of one simdgroup, every lane taking part, by
+/// `op` on the format's values: an exclusive form's operands shifted up one lane first (lane 0
+/// the identity `id`); then in round `d` (1, 2, 4, 8, 16) each lane combines the total of its
+/// other `d`-lane block in front of its own block's total, and in front of its prefix where that
+/// block is the lower one. The empty exclusive float sum is `+0` (`zero`).
+fn prefix_tree<T: Copy>(
+    x: &[T],
+    exclusive: bool,
+    id: T,
+    zero: Option<T>,
+    op: &dyn Fn(T, T) -> T,
+) -> Vec<T> {
+    let y: Vec<T> = (0..32)
+        .map(|m| match (exclusive, m) {
+            (false, _) => x[m],
+            (true, 0) => id,
+            (true, _) => x[m - 1],
+        })
+        .collect();
+    let mut total = y.clone();
+    let mut prefix = y;
+    for d in [1usize, 2, 4, 8, 16] {
+        let before = total.clone();
+        for m in 0..32 {
+            let theirs = before[m ^ d];
+            total[m] = op(theirs, before[m]);
+            if m & d != 0 {
+                prefix[m] = op(theirs, prefix[m]);
+            }
+        }
+    }
+    if let (true, Some(z)) = (exclusive, zero) {
+        prefix[0] = z;
+    }
+    prefix
+}
+
+/// A simdgroup prefix sum or product where every lane takes part (`group::tree_scan`) is F4's
+/// tree bit for bit: its rounds 1 and 2 by quad swaps read the lanes F4's shuffle-xors read, in
+/// the same order ([`prefix_tree`]), for an exclusive form over the operands shifted one lane.
+/// Checked on the CPU interpreter for `float` and `half` (each `half` step rounded) inclusive and
+/// exclusive sums and products, on the `Direct` tier at 32 lanes (MoltenVK's profile, its `half`
+/// held in `f32`; NVIDIA's Linux profile, at 16 bits; the `Direct` tier with no quad class, whose
+/// first two rounds are shuffle-xors) and the `Cluster32` tier at 64 lanes. Each operand set's
+/// tree differs from the lane-order chain on some lane, so the order is what the test reads, and
+/// the modules hold quad swaps where the stage takes quad instructions and no broadcast.
+#[test]
+fn whole_simdgroup_prefixes_keep_the_tree_order() {
+    use metal2vulkan_devtools::half_simd_reductions::{
+        round, value, PRODUCT_OPERANDS, SUM_OPERANDS,
+    };
+    let bc = match llvm_assemble_text(&prefix_module()) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the prefix module: {why}"),
+    };
+    let half_op = |product: bool| -> Box<dyn Fn(u16, u16) -> u16> {
+        if product {
+            Box::new(|a, b| round(value(a) * value(b)))
+        } else {
+            Box::new(|a, b| round(value(a) + value(b)))
+        }
+    };
+    let float_op = |product: bool| -> Box<dyn Fn(f32, f32) -> f32> {
+        if product {
+            Box::new(|a, b| a * b)
+        } else {
+            Box::new(|a, b| a + b)
+        }
+    };
+    // What each kernel writes, per thread, and whether its tree differs from the lane-order chain.
+    let mut want: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for (stem, _, exclusive, product) in PREFIXES {
+        let (mut floats, mut halves) = (Vec::new(), Vec::new());
+        let (mut float_chain, mut half_chain) = (0, 0);
+        for g in 0..8usize {
+            let x: Vec<f32> = (0..32)
+                .map(|l| prefix_operand((32 * g + l) as u32, product))
+                .collect();
+            let op = float_op(product);
+            let (id, zero) = if product {
+                (1.0, None)
+            } else {
+                (-0.0, Some(0.0))
+            };
+            let tree = prefix_tree(&x, exclusive, id, zero, &*op);
+            let table = if product {
+                &PRODUCT_OPERANDS
+            } else {
+                &SUM_OPERANDS
+            };
+            let hx: Vec<u16> = table[g].to_vec();
+            let hop = half_op(product);
+            let (hid, hzero) = if product {
+                (0x3c00, None)
+            } else {
+                (0x8000, Some(0))
+            };
+            let htree = prefix_tree(&hx, exclusive, hid, hzero, &*hop);
+            for m in 0..32 {
+                let upto = m + usize::from(!exclusive);
+                let chain = x[..upto].iter().fold(id, |a, &b| op(a, b));
+                let hchain = hx[..upto].iter().fold(hid, |a, &b| hop(a, b));
+                float_chain += usize::from(chain.to_bits() != tree[m].to_bits() && upto > 0);
+                half_chain += usize::from(hchain != htree[m] && upto > 0);
+            }
+            floats.extend(tree.iter().map(|f| f.to_bits()));
+            halves.extend(htree.iter().map(|&h| u32::from(h)));
+        }
+        assert!(float_chain > 0, "float {stem}: the tree is the chain");
+        assert!(half_chain > 0, "half {stem}: the tree is the chain");
+        want.insert(format!("prefix_float_{stem}"), floats);
+        want.insert(format!("prefix_half_{stem}"), halves);
+    }
+    let nvidia = profile("nvidia-rtx50-linux").expect("profile");
+    for (p, lanes, tier) in [
+        (moltenvk(), SubgroupSize::W32, Tier::Direct),
+        (nvidia, SubgroupSize::W32, Tier::Direct),
+        (moltenvk_without_quads(), SubgroupSize::W32, Tier::Direct),
+        (wave64(), SubgroupSize::W64, Tier::Cluster32),
+    ] {
+        let quads = p.fields().subgroup.quad_instructions(Stage::Kernel);
+        for (kernel, words) in &want {
+            let (plan, m) = typed_module(&bc, kernel, &p).expect("typed module");
+            assert_eq!(plan.simd.1, tier, "{kernel}");
+            let a = compile(&bc, kernel, &p).expect("compile");
+            let (_, spirv) = link_and_validate(&a, &p).expect("valid");
+            let text = spirv_dis(&spirv);
+            assert_eq!(
+                text.contains("OpGroupNonUniformQuadSwap"),
+                quads,
+                "{kernel}"
+            );
+            assert!(!text.contains("OpGroupNonUniformBroadcast "), "{kernel}");
+            let got = run_all(&plan, &m, [256, 1, 1], lanes);
+            for (t, (g, w)) in got.iter().zip(words).enumerate() {
+                assert_eq!(
+                    g, w,
+                    "{kernel} thread {t} at {lanes:?}: {g:#010x}, tree {w:#010x}"
+                );
+            }
+        }
+    }
+}
+
+/// No simdgroup sum, product, prefix sum or prefix product is the device's subgroup arithmetic on
+/// any committed profile (`lower::simd::group::shuffle_tree`): a subgroup addition in a loop nest
+/// can keep a device from ever finishing the dispatch (the RTX 5080 Laptop, NVIDIA 615.71.09). So
+/// the modules of `simd_sum_k` (a `uint` and a `float` sum), `simd_half_sum_k`, `simd_prefix_k`
+/// (`uint` prefix sums under a branch on the lane) and `simd_float_prefix_k` hold no
+/// `OpGroupNonUniformIAdd`, `FAdd`, `IMul` or `FMul`. Where every lane takes part a sum's five
+/// rounds read lane `m ^ d` (`group::other_block`): on NVIDIA's Linux profile, the `Direct` tier
+/// at 32 lanes, and on the wave64 profile, the `Cluster32` tier, two `OpGroupNonUniformQuadSwap`s
+/// and three `OpGroupNonUniformShuffleXor`s by a constant a sum; on the `Direct` tier with no quad
+/// class in any stage, five shuffle-xors. No sum reads a lane by a broadcast or an indexed shuffle
+/// there. A prefix sum under a branch on the lane may be partly live: its rounds read each block's
+/// first live lane by indexed shuffles through the ballot, with no quad swap (`group::tree_scan`).
+/// `simd_minmax_k` keeps the device's minimum and maximum, which the count reads.
+#[test]
+fn simd_sums_and_scans_emit_no_subgroup_arithmetic() {
+    const BROADCAST: u32 = 337;
+    const SHUFFLE: u32 = 345;
+    const SHUFFLE_XOR: u32 = 346;
+    const QUAD_SWAP: u32 = 366;
+    const IADD: u32 = 349;
+    const FADD: u32 = 350;
+    const IMUL: u32 = 351;
+    const FMUL: u32 = 352;
+    let Some(bc) = assemble("simd_ops") else {
+        return;
+    };
+    // Each group operation of a kernel's module, by its opcode.
+    let ops = |kernel: &str, p: &DeviceProfile| -> Option<BTreeMap<u32, usize>> {
+        let a = compile(&bc, kernel, p).ok()?;
+        link_and_validate(&a, p).unwrap_or_else(|e| panic!("{kernel}: L3: {e}"));
+        let words = &a.module.words;
+        let mut ops = BTreeMap::new();
+        let mut at = 5;
+        while let Some(&w) = words.get(at) {
+            let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
+            if (333..=366).contains(&op) {
+                *ops.entry(op).or_insert(0) += 1;
+            }
+            at += len.max(1);
+        }
+        Some(ops)
+    };
+    let kernels = [
+        "simd_sum_k",
+        "simd_half_sum_k",
+        "simd_prefix_k",
+        "simd_float_prefix_k",
+    ];
+    let mut compiled = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for kernel in kernels {
+            let Some(ops) = ops(kernel, &p) else {
+                continue;
+            };
+            compiled += 1;
+            for op in [IADD, FADD, IMUL, FMUL] {
+                assert_eq!(
+                    ops.get(&op),
+                    None,
+                    "{stem} {kernel}: opcode {op} in {ops:?}"
+                );
+            }
+        }
+    }
+    assert!(compiled > 0, "no profile compiled a kernel");
+    let nvidia = profile("nvidia-rtx50-linux").expect("profile");
+    let count = |p: &DeviceProfile, kernel: &str, op: u32| {
+        ops(kernel, p).expect(kernel).get(&op).copied().unwrap_or(0)
+    };
+    // (profile, kernel, quad swaps, broadcasts, shuffle-xors, shuffles) where every lane takes
+    // part: `simd_sum_k` holds two sums, `simd_half_sum_k` one.
+    let whole: [(&DeviceProfile, &str, [usize; 4]); 6] = [
+        (&nvidia, "simd_sum_k", [4, 0, 6, 0]),
+        (&nvidia, "simd_half_sum_k", [2, 0, 3, 0]),
+        (&wave64(), "simd_sum_k", [4, 0, 6, 0]),
+        (&wave64(), "simd_half_sum_k", [2, 0, 3, 0]),
+        (&moltenvk_without_quads(), "simd_sum_k", [0, 0, 10, 0]),
+        (&moltenvk_without_quads(), "simd_half_sum_k", [0, 0, 5, 0]),
+    ];
+    for (p, kernel, want) in whole {
+        let got = [QUAD_SWAP, BROADCAST, SHUFFLE_XOR, SHUFFLE].map(|op| count(p, kernel, op));
+        assert_eq!(
+            got, want,
+            "{kernel}: quad swaps, broadcasts, xors, shuffles"
+        );
+    }
+    // Two prefix sums that may be partly live, an inclusive and an exclusive one: five indexed
+    // shuffles each through the ballot, and the exclusive one's read of the lane below.
+    let partly = ops("simd_prefix_k", &nvidia).expect("simd_prefix_k");
+    assert_eq!(partly.get(&QUAD_SWAP), None, "{partly:?}");
+    assert_eq!(partly.get(&BROADCAST), None, "{partly:?}");
+    assert_eq!(partly.get(&SHUFFLE), Some(&11), "{partly:?}");
+    let minmax = ops("simd_minmax_k", &nvidia).expect("simd_minmax_k");
+    assert!(
+        (353..=358).any(|op| minmax.contains_key(&op)),
+        "simd_minmax_k keeps the device's reductions: {minmax:?}"
+    );
 }
 
 /// `gsm2_vertex_quad_permutes`' quad broadcasts and shuffle-xors by a constant lane or mask in
@@ -780,7 +1180,7 @@ fn vertex_quads_need_no_quad_operations_in_all_stages() {
         crate::pipeline::testing::description("intel-irisxe-rplp-anv").expect("description");
     assert!(desc.subgroup.quad_operations_in_all_stages);
     desc.subgroup.quad_operations_in_all_stages = false;
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -958,8 +1358,8 @@ fn compute_derivatives_with_a_simd_operation_are_refused() {
 
 /// Metal has no simdgroup or quad function of 64-bit integers but the ballot (its `metal_simdgroup`
 /// and `metal_quadgroup` headers enable them for 8- to 32-bit integers, `half`, `float`, and
-/// `double` only), so a call of one is invalid input on every committed profile, never
-/// `Int64Arithmetic` or a subgroup capability.
+/// `double` only), so a call of one is invalid input on every committed profile, never a subgroup
+/// capability.
 #[test]
 fn sixty_four_bit_group_operations_are_not_metal() {
     let text = std::fs::read_to_string(engine_dir().join("store_const.ll")).expect("read");
@@ -1033,7 +1433,7 @@ fn uniform_control_flow_mode_without_maximal_reconvergence() {
         "the description names shaderMaximalReconvergence"
     );
     let desc = DeviceDescription::from_khronos_json(&cleared, None).expect("description");
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -1181,26 +1581,19 @@ fn mask_expected(kernel: &str, n: u32, t: u32) -> u32 {
 }
 
 /// `quad_ballot` and `simd_active_threads_mask` (Apple's `air.quad_ballot` and
-/// `air.simd_active_threads_mask.i64`) give Metal's masks in the `Direct` tier at 32 lanes
-/// (with and without `shaderInt64`) and the `Cluster32` tier at 64, uniform and divergent, in
-/// both scheduling orders.
+/// `air.simd_active_threads_mask.i64`) give Metal's masks in the `Direct` tier at 32 lanes and
+/// the `Cluster32` tier at 64, uniform and divergent, in both scheduling orders.
 #[test]
 fn quad_ballots_and_simd_active_masks_run_in_every_subgroup_tier() {
     let Some(bc) = assemble("simd_masks") else {
         return;
     };
-    let runs: [(DeviceProfile, Tier, SubgroupSize, &[[u32; 3]]); 3] = [
+    let runs: [(DeviceProfile, Tier, SubgroupSize, &[[u32; 3]]); 2] = [
         (
             moltenvk(),
             Tier::Direct,
             SubgroupSize::W32,
             &[[32, 1, 1], [64, 1, 1], [8, 8, 1]],
-        ),
-        (
-            moltenvk_without_int64(),
-            Tier::Direct,
-            SubgroupSize::W32,
-            &[[64, 1, 1]],
         ),
         (
             wave64(),
@@ -1295,7 +1688,7 @@ fn a_fragment_quad_lane_needs_fragment_subgroups_and_no_quad_class() {
     assert!(!lane.contains("GroupNonUniformQuad"), "no quad class");
     let mut desc = crate::pipeline::testing::description("moltenvk-m3").expect("description");
     desc.subgroup.supported_stages = crate::vk::ShaderStageFlags::COMPUTE;
-    let p = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let p = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();
@@ -1480,13 +1873,13 @@ fn float_group_arithmetic_without_fast_flags_keeps_signed_zeros() {
         ("wave64", wave64(), Tier::Cluster32, Tier::Cluster32),
         (
             "lavapipe",
-            profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile"),
+            profile("lavapipe").expect("profile"),
             Tier::Emulated,
             Tier::Direct,
         ),
         (
             "runtime-floor",
-            profile("runtime-floor", DevicePolicy::RESIDENT_TABLES).expect("profile"),
+            profile("runtime-floor").expect("profile"),
             Tier::Emulated,
             Tier::Emulated,
         ),
@@ -1568,7 +1961,7 @@ fn vertex_lane_reads_past_the_draw_name_no_inactive_lane() {
         ("amd-780m-radv", Tier::Cluster32, SubgroupSize::W64),
         ("nvidia-rtx5080-laptop", Tier::Direct, SubgroupSize::W32),
     ] {
-        let p = profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile");
+        let p = profile(stem).expect("profile");
         let (a, plan, m) = compile_kept(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(plan.simd.1, tier, "{stem}");
@@ -1597,6 +1990,7 @@ fn vertex_lane_reads_past_the_draw_name_no_inactive_lane() {
             push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
             spec: BTreeMap::new(),
         };
+        let res = super::identity_harness::bind(&m, res, &Default::default());
         for order in [Order::Forward, Order::Reverse] {
             let cfg = Config {
                 workgroups: [n, 1, 1],
@@ -1913,7 +2307,7 @@ fn a_device_without_quad_control_refuses_full_quads() {
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
     assert!(!desc.features.contains(&VkFeature::ShaderQuadControl));
     assert!(!desc.extensions.contains(&VkExtension::KhrShaderQuadControl));
-    let without = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let without = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();

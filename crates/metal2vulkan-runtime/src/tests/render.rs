@@ -30,7 +30,7 @@
 mod on_device {
     use crate::cache::{hex, read_record};
     use crate::tests::command::on_device::{each_device, within};
-    use crate::tests::draw::on_device::ABSENT_READ;
+    use crate::tests::draw::on_device::{forms, ABSENT_READ};
     use crate::tests::{devices_of_the_cfgs_kind, keeps_a_blob, keeps_creations};
     use crate::{
         ColorAttachmentDescriptor, Device, DeviceOptions, Error, FunctionDescriptor, Gap, Gauges,
@@ -41,8 +41,10 @@ mod on_device {
     use metal2vulkan::library::{
         FunctionCompileKey, FunctionConstantValue, FunctionConstantValues,
     };
-    use metal2vulkan::metal::{BlendFactor, DataType};
-    use metal2vulkan::pipeline::StageEntries;
+    use metal2vulkan::metal::{BlendFactor, DataType, VertexFormat};
+    use metal2vulkan::pipeline::{
+        StageEntries, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    };
     use metal2vulkan::Budget;
     use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, llvm_assemble_text, AssembleError};
     use std::path::{Path, PathBuf};
@@ -130,10 +132,53 @@ mod on_device {
             let made_state = state(name, &device, &d);
             assert_eq!(
                 made(&before, &counters.metrics()).1,
-                1,
+                forms(&device),
                 "{name}: the fill's pipeline"
             );
             drop(made_state);
+        });
+    }
+
+    /// Every device makes the state of `dic_post_process`' full-screen pass, the shape of a
+    /// model viewer's post-process state: one RGBA16Float colour, `[[stage_in]]` attribute 0 a
+    /// float4 from buffer 0 at stride 16 and attribute 1 a float2 from buffer 5 at stride 8, and
+    /// the fragment function's bool constants 0 false, 1 true, 3 false and 4 true. The shape
+    /// alone is no draw input the encoder does not supply.
+    #[test]
+    fn every_device_makes_a_post_process_state_of_two_stage_in_buffers_and_bool_constants() {
+        let Some(library) = library_of("engine/dic_post_process.ll") else {
+            return;
+        };
+        let bool_of = |on: bool| FunctionConstantValue::new(DataType::Bool, [u8::from(on)]);
+        let constants = FunctionConstantValues::defaults()
+            .with_index(0, bool_of(false))
+            .with_index(1, bool_of(true))
+            .with_index(3, bool_of(false))
+            .with_index(4, bool_of(true));
+        let function = |name| {
+            let mut f = FunctionDescriptor::new(library.function(name).expect("the function"));
+            f.constants = constants.clone();
+            f.specialized = true;
+            StageSource::Function(f)
+        };
+        let mut d = RenderPipelineDescriptor::new(function("dic_full_screen"));
+        d.fragment = Some(function("dic_post_process"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
+        let mut vertex = VertexDescriptor::new();
+        for (attribute, format, buffer, stride) in [
+            (0, VertexFormat::Float4, 0, 16),
+            (1, VertexFormat::Float2, 5, 8),
+        ] {
+            (vertex.attributes)
+                .insert(attribute, VertexAttributeDescriptor::new(format, 0, buffer));
+            (vertex.layouts).insert(buffer, VertexBufferLayoutDescriptor::new(Some(stride)));
+        }
+        d.vertex_descriptor = Some(vertex);
+        each_device("render_post_process", |name, _, device| {
+            match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
+                Ok(made_state) => drop(made_state),
+                Err(error) => panic!("{name}: {error:?}"),
+            }
         });
     }
 
@@ -168,7 +213,7 @@ mod on_device {
             let a = state(name, &device, &first);
             assert_eq!(
                 made(&before, &counters.metrics()),
-                (2, 1),
+                (2, forms(&device)),
                 "{name}: the first state's lowerings and pipelines"
             );
             let held = counters.gauges();
@@ -189,7 +234,11 @@ mod on_device {
                 let before = counters.metrics();
                 let c = state(name, &device, d);
                 let (lowered, pipelines) = made(&before, &counters.metrics());
-                assert_eq!(pipelines, 1, "{name}: {other}: its own pipeline");
+                assert_eq!(
+                    pipelines,
+                    forms(&device),
+                    "{name}: {other}: its own pipeline"
+                );
                 assert!(lowered <= 2, "{name}: {other}: at most two lowerings");
                 assert!(!shared(&a, &c), "{name}: {other}: another content");
             }
@@ -353,7 +402,11 @@ mod on_device {
                     [(2, 0), (0, 2)][round],
                     "{name}: device {round}'s lowerings"
                 );
-                assert_eq!(metrics.pipelines_created, 1, "{name}: device {round}");
+                assert_eq!(
+                    metrics.pipelines_created,
+                    forms(&device),
+                    "{name}: device {round}"
+                );
                 drop(made);
                 drop(device);
                 // The teardown ends once the reaper wrote what it was given.
@@ -486,9 +539,13 @@ mod on_device {
                 );
                 drop(made);
                 if let Some(names) = recorded {
+                    // As the device keys its render contents: without the loop, under the input
+                    // attachments' variant.
+                    let mut variant = VariantKey::new();
+                    variant.input_attachments = !device.core().feedback_loop;
                     let keys = (device.core().translator).render_variant_key(
                         &d,
-                        &VariantKey::new(),
+                        &variant,
                         &Budget::standard(),
                         &StageEntries::new(),
                     );

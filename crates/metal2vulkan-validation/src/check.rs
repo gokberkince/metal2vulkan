@@ -15,6 +15,7 @@ mod conformance;
 pub mod grid_reach;
 pub mod interface;
 pub mod loop_free;
+pub mod output_words;
 pub mod safety_census;
 pub mod table_index;
 
@@ -572,7 +573,6 @@ fn omitted_constants_error(
     let request = metal2vulkan_air::canon::SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: Default::default(),
         entry: entry.to_string(),
         constants,
     };

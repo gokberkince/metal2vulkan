@@ -4,11 +4,12 @@
 // integer arithmetic, sampling through a runtime sampler, through a constexpr one and over a grid
 // more than one deep, products by a constant zero of either sign, many buffers bound for each of
 // many dispatches, many one-wave threadgroups that each do almost nothing, reads of a table of
-// constants, and a grid's cells indexed by row, with the control the harness's tests hold beside
-// it; and one kernel the new runtime's device tests run against Metal's reading of it
-// (row_barrier). Written from scratch for it;
-// `scripts/regen-air-fixtures/regen-air-fixtures.sh --dir harness` compiles it. The harness holds a
-// CPU reference of every workload's result. No translator sweep reads this directory.
+// constants, rows of floats written four at a time into a Shared buffer with their tail guarded,
+// and a grid's cells indexed by row, with the control the harness's tests hold beside it; and one
+// kernel the new runtime's device tests run against Metal's reading of it (row_barrier). Written
+// from scratch for it; `scripts/regen-air-fixtures/regen-air-fixtures.sh --dir harness` compiles
+// it. The harness holds a CPU reference of every workload's result. No translator sweep reads this
+// directory.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -40,6 +41,48 @@ kernel void fma_chains(device float *destination [[buffer(0)]],
         b = fma(b, 0.875f, a * 0.125f);
     }
     destination[index] = a + b;
+}
+
+// Float SIMD sums in a loop: thread i takes the 16 floats source[16 i + k], whole numbers below
+// 256, and adds simd_sum of each, k by k, with every lane taking part, and again where its lane is
+// at most (g + k) & 31, g its threadgroup, so the lanes above leave the sum. Every sum is a whole
+// number below 2^24, so every order of the additions gives the same float.
+kernel void simd_fsum(device const float *source [[buffer(0)]],
+                      device float *destination [[buffer(1)]],
+                      uint index [[thread_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint group [[threadgroup_position_in_grid]]) {
+    float whole = 0.0f;
+    float part = 0.0f;
+    for (uint k = 0; k < 16; ++k) {
+        float x = source[16 * index + k];
+        whole += simd_sum(x);
+        if (lane <= ((group + k) & 31)) {
+            part += simd_sum(x);
+        }
+    }
+    destination[2 * index] = whole;
+    destination[2 * index + 1] = part;
+}
+
+// Float SIMD prefix sums in a loop, as simd_fsum: the inclusive sum with every lane taking part,
+// and the exclusive sum where the lane is at least (g + k) & 31, so the lanes below leave it.
+kernel void simd_fscan(device const float *source [[buffer(0)]],
+                       device float *destination [[buffer(1)]],
+                       uint index [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint group [[threadgroup_position_in_grid]]) {
+    float inclusive = 0.0f;
+    float exclusive = 0.0f;
+    for (uint k = 0; k < 16; ++k) {
+        float x = source[16 * index + k];
+        inclusive += simd_prefix_inclusive_sum(x);
+        if (lane >= ((group + k) & 31)) {
+            exclusive += simd_prefix_exclusive_sum(x);
+        }
+    }
+    destination[2 * index] = inclusive;
+    destination[2 * index + 1] = exclusive;
 }
 
 // Threadgroup memory with barriers: the inclusive prefix sum of each threadgroup's 256 words, by
@@ -412,4 +455,53 @@ kernel void constant_reads(constant uint4 *table [[buffer(0)]],
         folded = (folded ^ entry.x ^ entry.y) + (entry.z ^ entry.w);
     }
     destination[index] = folded;
+}
+
+// Rows of `shape.x` floats written into a Shared buffer four at a time from a float4, the row's
+// last thread writing what fits: the first float, then the next three where the row holds them,
+// else the next two, else the next one. `shape.y` threads a row. A row starts at a multiple of 16
+// bytes only where its index times `shape.x` is a multiple of 4.
+kernel void row_tail(device const float4 *source [[buffer(0)]],
+                     device float *destination [[buffer(1)]],
+                     constant uint2 &shape [[buffer(2)]],
+                     uint index [[thread_position_in_grid]]) {
+    uint w = shape.x;
+    uint row = index / shape.y;
+    uint col = (index % shape.y) << 2;
+    if (col >= w) {
+        return;
+    }
+    float4 v = source[index];
+    uint i = row * w + col;
+    destination[i] = v.x;
+    if ((col | 3) < w) {
+        destination[i + 1] = v.y;
+        destination[i + 2] = v.z;
+        destination[i + 3] = v.w;
+    } else if ((col | 2) < w) {
+        destination[i + 1] = v.y;
+        destination[i + 2] = v.z;
+    } else if ((col | 1) < w) {
+        destination[i + 1] = v.y;
+    }
+}
+
+// Writes of a texture buffer, one texel a thread: texel i takes the code the top byte of a hash of
+// i names, as each channel's value `c / 255`, so a format of 8-bit unorm channels stores the code.
+kernel void texel_buffer_write(texture_buffer<float, access::write> destination [[texture(0)]],
+                               uint index [[thread_position_in_grid]]) {
+    float value = float((index * 2654435761u) >> 24) * (1.0f / 255.0f);
+    destination.write(float4(value), index);
+}
+
+// Reads of a texture buffer: each thread sums 16 consecutive texels and writes the sum of the
+// total's lanes.
+kernel void texel_buffer_sum16(texture_buffer<float, access::read> source [[texture(0)]],
+                               device float *sums [[buffer(0)]],
+                               uint index [[thread_position_in_grid]]) {
+    float4 total = float4(0.0f);
+    for (uint i = 0; i < 16; ++i) {
+        total += source.read(index * 16 + i);
+    }
+    sums[index] = total.x + total.y + total.z + total.w;
 }

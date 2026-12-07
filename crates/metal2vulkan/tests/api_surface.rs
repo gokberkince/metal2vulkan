@@ -193,6 +193,15 @@ surface! {
         enum Capability N;
         enum Feature N;
         enum LowerFamily N;
+        enum Cause N;
+        enum AccessCause N;
+        enum TessellationCause N;
+        enum ImageblockCause N;
+        enum PartialThreadgroupsCause N;
+        enum IdentityCause N;
+        enum FormatCause N;
+        enum StageIoCause N;
+        enum VaryingCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;
@@ -222,7 +231,6 @@ surface! {
         struct MetalDeviceProperties N;
         struct SimdSupport N;
         struct StageSimd N;
-        struct DevicePolicy N;
         struct DeviceProfile O;
         const KERNEL_BUFFER_BINDINGS;
         const IDENTITY_BUFFER_BYTES;
@@ -232,11 +240,9 @@ surface! {
         struct ImageCaps N;
         struct FloatControls N;
         struct FloatWidthControls N;
-        enum HandleDomain N;
         enum Independence N;
         struct Limits N;
         struct MeshLimits N;
-        enum PointerDomain N;
         struct DescriptorCaps N;
         enum FunctionStorage N;
         enum SimdClass N;
@@ -302,6 +308,12 @@ surface! {
     "pipeline" => metal2vulkan::pipeline {
         fn heap_sampler_capacity;
         fn heap_unused_while_pending;
+        const SECOND_PLANE_SET;
+        const INPUT_ATTACHMENT_SET;
+        const IN_PLACE_COLORS;
+        const IN_PLACE;
+        const IN_PLACE_COLOR_SHIFT;
+        fn in_place_word;
         fn arena_bytes;
         fn region_bytes;
         fn nonuniform_region_bytes;
@@ -315,6 +327,11 @@ surface! {
         fn own_kernel;
         struct ExecutionCounts E;
         enum OwnKernel N;
+        fn own_draw;
+        struct OwnDrawModules N;
+        enum SampleAspect E;
+        struct SampleBytes E;
+        enum SampleWrite E;
         struct ComputePipeline N;
         struct ComputePipelineMetalInfo N;
         struct CompileReport N;
@@ -330,10 +347,7 @@ surface! {
         struct RenderPipeline N;
         struct RuntimeDependency N;
         struct SpecConstant N;
-        struct SpecClause N;
-        struct SpecTest N;
         struct SpecializationLayout N;
-        struct SpecializedNote N;
         struct StageModule N;
         struct StrategyCensus N;
         struct StrategyUse N;
@@ -360,7 +374,6 @@ surface! {
         struct BlendState N;
         struct ColorAttachmentState N;
         struct GraphicsState N;
-        struct InputAttachmentUse N;
         struct LineBandState N;
         struct TessellationState N;
         struct AccessSet N;
@@ -369,16 +382,12 @@ surface! {
         enum BufferKind N;
         struct BufferSlot N;
         struct CommandWrites E;
-        struct LevelReads N;
         enum NumberedSampler N;
         enum PatchDomain N;
         struct PipelineInterface N;
         struct PlacedField N;
         enum PushLoc N;
         struct PushPlacement N;
-        struct SampledLevels N;
-        struct SamplerArray N;
-        struct SamplerLevels N;
         struct SamplerSlot N;
         enum SlotInterface N;
         struct TextureAccess N;
@@ -394,6 +403,8 @@ surface! {
         struct AmplificationDraws N;
         enum ChannelWrite N;
         struct ExtendedRangeColor N;
+        struct ExtendedUnormBlend N;
+        struct ExtendedUnormColor N;
         enum FactorLane N;
         enum KernelVariant N;
         struct LoweringInputs N;
@@ -415,6 +426,7 @@ surface! {
         enum ImageDim N;
         struct ImageHandleClass N;
         enum PushField N;
+        const SEQ_CST_FENCE_WORD;
         enum ResourceKind N;
         struct ResourceSlot E;
         enum SampledType N;
@@ -558,6 +570,7 @@ surface! {
         fn srgb_sibling;
         fn views_without_usage;
         fn views_with_usage;
+        fn swizzle_reads_unchanged;
         fn block_extent;
         enum Footprint N;
         fn footprint;
@@ -576,6 +589,11 @@ surface! {
         fn writes_dropped;
         fn ycbcr_renders;
         fn ycbcr_pass_refused;
+        fn extended_unorm_clear;
+        fn normalized_color;
+        fn second_plane;
+        fn second_plane_clear;
+        fn second_plane_attachments;
         fn x_channel;
         fn bound_texel_format;
         fn integer_channels_word;
@@ -585,18 +603,33 @@ surface! {
         enum ChromaSubsampling N;
         enum YCbCrReads N;
         fn ycbcr_format;
+        enum YCbCrRange N;
+        enum YCbCrMatrix N;
+        fn plane_formats;
         fn rotated_channels;
         fn to_rotated_image;
         fn alpha_in_red;
         fn alpha_in_red_format;
+        struct TexelWords E;
+        enum WordLayout E;
+        struct TexelField E;
+        enum FieldKind E;
+        enum TexelBufferForm E;
+        fn required_storage_texel_buffer;
+        fn texel_buffer_words;
+        fn texel_buffer_form;
+        fn texel_buffer_read_write;
+        const WORD_FORMATS;
+        fn texel_words;
+        fn word_format;
     }
     "metal::resource_word" => metal2vulkan::metal::resource_word {
         struct TextureWord E;
+        struct ReservedYCbCrMatrix E;
     }
     "metal::sampler" => metal2vulkan::metal::sampler {
         struct SamplerUse N;
         struct SamplerWord E;
-        struct AddressModeMap O;
         enum OpaqueBlackBorder N;
         enum DeviceLodBias N;
         const NOT_MIPMAPPED_MAX_LOD;
@@ -701,7 +734,7 @@ surface! {
 // ---- The consumer flow through the public paths (M5 "`CompiledFunction` round trip") ----
 
 use metal2vulkan::cache::{Hash256, PipelineArtifact, PipelineKey};
-use metal2vulkan::device::{Device, DeviceDescription, DevicePolicy, FloatWidth};
+use metal2vulkan::device::{Device, DeviceDescription, FloatWidth};
 use metal2vulkan::library::{CompiledFunction, Library};
 use metal2vulkan::metal::{PixelFormat, VertexFormat};
 use metal2vulkan::pipeline::{
@@ -743,19 +776,19 @@ fn fixture(stem: &str) -> Option<Vec<u8>> {
     common::llvm_as(&text, &format!("{stem}.ll"))
 }
 
-/// Committed profile `stem` as a device with the resident-table domains.
+/// Committed profile `stem` as a device from `Device::from_queries`.
 fn device(stem: &str) -> Device {
-    device_under(stem, DevicePolicy::RESIDENT_TABLES)
+    device_under(stem)
 }
 
-/// [`device`] under `policy`.
-fn device_under(stem: &str, policy: DevicePolicy) -> Device {
+/// Committed profile `stem`'s description through `Device::from_queries` ([`device`]).
+fn device_under(stem: &str) -> Device {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles")
         .join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).expect("profile");
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc, policy).expect("device")
+    Device::from_queries(desc).expect("device")
 }
 
 /// `f` compiled on `dev`, encoded, and decoded: the decoded function equals the original and
@@ -876,7 +909,7 @@ fn the_precision_contract_names_each_float_operations_notes() {
             .expect("a float operator")
             .contains(&PrecisionNote::DeviceArithmetic)
     );
-    let native = device_under("lavapipe", DevicePolicy::RESIDENT_TABLES);
+    let native = device_under("lavapipe");
     assert_eq!(
         PrecisionNote::of_float_operator(
             BinOp::FDiv,

@@ -1,11 +1,10 @@
 //! Framebuffer fetch: what orders it, and the writes no form computes over the texel it reads.
 //!
 //! **Where.** Metal orders a fetch after every earlier fragment of the pixel, across draws. A color
-//! input reads the attachment's input attachment (`color`), which Vulkan orders so only under
-//! rasterization-order color attachment access, which no form here takes: the read is ordered
-//! between draws alone, by the consumer's barrier of the subpass's dependency on itself, and notes
-//! `PrecisionNote::UnorderedFetchWithinDraw`; under the identity domains it reads the attachment's
-//! pushed texture at the invocation's pixel instead (`PushField::FetchedColor`, [`pixel`]). The
+//! input reads the attachment's pushed texture at the invocation's pixel (`color`,
+//! `PushField::FetchedColor`, [`pixel`]), which nothing orders against the overlapping fragments
+//! of one draw: the read is ordered between draws alone, by the consumer's barrier of the subpass's
+//! dependency on itself, and notes `PrecisionNote::UnorderedFetchWithinDraw`. The
 //! pixel interlock orders no fetch: it serves raster order groups on memory the function itself
 //! reads and writes (`fragment::rog`).
 //!
@@ -25,14 +24,19 @@
 //! `sampleRateShading`.
 //!
 //! **Apple's extended-range forms** (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10` and their
-//! `_sRGB` twins, [`codes_round_the_tile`]): Metal's tile memory holds such an attachment as `half`
-//! through a render pass and rounds it to the codes only at the store, so a fetch or a blend onto
-//! what an earlier draw of the pass wrote sees that draw's `half`, which the codes the attachment
-//! holds do not keep. A fetch of one, and a blend into one the function writes, are not
-//! implemented: refused on every device (`Feature::Format`, at the attachment; here, in
-//! `color::select_param`, and in `stage_io::extended_color`). An unblended write, a masked one
+//! `_sRGB` twins): Metal's tile memory holds such an attachment as `half` through a render pass
+//! and rounds it to the codes only at the store, so a fetch or a blend onto what an earlier draw of
+//! the pass wrote sees that draw's `half`, which the codes the attachment holds do not keep. A
+//! fetch of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment, held as the UNORM codes of
+//! its bits, decodes the codes and records `PrecisionNote::ExtendedRangeFetch`
+//! (`color::select_param`). A fetch of an `_sRGB` twin, held raw ([`codes_round_the_tile`]), and a
+//! blend into one the function writes, are not implemented: refused on every device
+//! (`Feature::Format`, at the attachment; here, in `color::select_param`, and in
+//! `stage_io::extended_color`). An unblended write, a masked one
 //! included, is built: a kept channel's code is the encode of the `half` the tile keeps there.
-//! `metal2vulkan-runtime` makes no extended-range texture (`Gap::TextureFormat`).
+//! `metal2vulkan-runtime` makes `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` in the UNORM formats
+//! of their bits (`RGB10A8_2P_XR10`'s alpha in an `R8_UNORM` plane of its own), and no `_sRGB` twin
+//! (`Gap::TextureFormat`).
 
 use crate::device::requirements::VkFeature;
 use crate::error::{Capability, Error, Feature, Unsupported};
@@ -43,13 +47,12 @@ use crate::metal::format::ExtendedRange;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{Constant, ConvOp, ImageOperands, MemAccess, Type as SType};
+use crate::spirv::ir::{Constant, ConvOp, MemAccess, Type as SType};
 
-/// Whether Metal's tile memory holds an attachment of `form` as `half` through a render pass and
-/// rounds it to the codes only at the store, where the attachment holds the codes: Apple's
-/// extended-range forms (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10` and their `_sRGB` twins), not
-/// a padded or bfloat one. A fetch of such an attachment, and a blend into one, are not
-/// implemented (`Feature::Format`, module docs).
+/// Whether Metal's tile memory holds an attachment of `form`, held raw, as `half` through a render
+/// pass and rounds it to the codes only at the store, where the attachment holds the codes: the
+/// `_sRGB` twins of Apple's extended-range forms, not a padded or bfloat form. A fetch of such an
+/// attachment, and a blend into one, are not implemented (`Feature::Format`, module docs).
 pub(crate) fn codes_round_the_tile(form: ExtendedRange) -> bool {
     !form.padded() && !form.bfloat()
 }
@@ -88,22 +91,6 @@ pub(super) fn plan_sample(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     }
     cx.families.fragment.fetch_sample = Some(stage_io::sample_id(cx));
     Ok(())
-}
-
-/// The image operands of a fetched color's read or write in a multisampled image (an input
-/// attachment, or a pushed texture's fetch): the invocation's `SampleId` for a per-sample
-/// function (`FragmentPlan::fetch_sample`), none for one sample.
-pub(super) fn operands(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-) -> BResult<ImageOperands> {
-    let Some(sample) = sample(cx, fb)? else {
-        return Ok(ImageOperands::default());
-    };
-    Ok(ImageOperands {
-        sample: Some(sample),
-        ..ImageOperands::default()
-    })
 }
 
 /// The invocation's `SampleId`, loaded, for a per-sample function; `None` for one sample.

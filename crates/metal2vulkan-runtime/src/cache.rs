@@ -48,7 +48,9 @@
 //! holds it (counted in `Metrics::pipeline_caches_replaced`); the next write replaces the blob with
 //! the fresh cache's data, so the blob holds at most the bound too, with no second file. A write
 //! of data past the bound, the teardown's of a cache that grew past it after the last look, is
-//! skipped (`Metrics::pipeline_cache_writes_skipped`). [`Gauges::pipeline_cache_bytes`] is the
+//! skipped (`Metrics::pipeline_cache_writes_skipped`), and its size kept as the last written, so
+//! the drop after the reaper's last write skipped neither reads the same data again nor counts
+//! another skip. [`Gauges::pipeline_cache_bytes`] is the
 //! cache's size at the reaper's last look. Without a directory the cache is the same, and nothing is on disk.
 //!
 //! **The lowerings.** The store keeps one file per lowered function (a kernel, or a render
@@ -57,14 +59,17 @@
 //! function's AIR, entry, constants and linked functions, its lowering inputs, the device
 //! profile's fingerprint and the translator's semantics version. The bytes are the translator's
 //! self-checking encoding (`CompiledFunction::to_bytes`), and bytes that do not decode for the key
-//! are a miss. A partial-threadgroups variant the translator refused is kept too, as a marker, and
+//! are a miss. A partial-threadgroups variant the translator refused is kept too, as a marker of
+//! why (the vote word, the structure the refusal names, or another refusal), and
 //! so is the translator's answer that a kernel observes its threadgroup partition, under its
 //! variant's key, until that variant's lowering replaces it.
 //!
 //! **The records.** A render content whose functions a device lowered keeps a record under
 //! `renders/`, named by the hex of the translator's key of its descriptor
 //! (`Device::queried_render_descriptor_key`), which reads no function: the `FunctionCompileKey` of
-//! each of its functions' lowerings ([`Lowerings`]). A state of a content the device does not hold
+//! each of its functions' lowerings, and, on a device without the attachment feedback loop, of
+//! its fragment function's lowering for the no inputs form where it has one ([`Lowerings`]). A
+//! state of a content the device does not hold
 //! reads its record in place of the translator's key of its compile (`Device::render_variant_key`),
 //! which decodes and specializes both functions, and then reads the lowerings the record names. The
 //! record's name covers everything that can change either lowering: every field of the descriptor,
@@ -135,6 +140,7 @@ use crate::pipeline::VariantRefusal;
 use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+use metal2vulkan::error::PartialThreadgroupsCause;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -151,10 +157,13 @@ use std::time::{Duration, Instant, SystemTime};
 /// lowerings fill.
 pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
 /// The most bytes of data a device's `VkPipelineCache` holds when the reaper looks before it is
-/// replaced by a fresh one, and so the most its blob holds: 128 MiB, past the 62.6 MB KosmicKrisp
-/// (the Mac host's driver) writes for a long recorded session's 448 pipelines, against 1.5-11.1 MB
-/// on NVIDIA's, RADV's and ANV's drivers for the same pipelines.
-pub(crate) const PIPELINE_CACHE_BOUND: u64 = 128 << 20;
+/// replaced by a fresh one, and so the most its blob holds: 256 MiB, about one and a half times the
+/// largest set measured, the 177.1 MB ANV (Mesa's Intel driver, on an Iris Xe) holds for the 1022
+/// pipelines of one compute benchmark's boot, against 22.8 MB on NVIDIA's driver and 5.5 MB on RADV
+/// for about as many; and past the 62.6 MB KosmicKrisp (the Mac host's driver) writes for a long
+/// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
+/// those.
+pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
@@ -179,29 +188,51 @@ pub(crate) const BLOBS_KEPT: usize = 4;
 /// waits, so the heaviest kernels, the costliest to lower again, are kept too.
 pub(crate) const PENDING_BYTES: u64 = 8 << 20;
 /// What a translation file holds where the translator refused the lowering, but for the vote word
-/// ([`REFUSED_VOTE`]): bytes no lowering encodes to, and that a file cut short is not.
+/// ([`REFUSED_VOTE`]) or a structure of the kernel's ([`REFUSALS`]): bytes no lowering encodes
+/// to, and that a file cut short is not.
 const REFUSED: &[u8] = b"m2v-refused";
+/// Each refusal of a partial-threadgroups variant the cache directory keeps
+/// ([`VariantRefusal`]), with the marker its translation file holds: the vote word's
+/// ([`REFUSED_VOTE`]), one for each structure of the kernel's the translator names, and any
+/// other refusal's ([`REFUSED`]). The markers are bytes no lowering encodes to, no two alike nor
+/// [`OBSERVES`], and none a file cut short.
+pub(crate) const REFUSALS: [(VariantRefusal, &[u8]); 5] = [
+    (VariantRefusal::VoteWord, REFUSED_VOTE),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::ComputeDerivatives),
+        b"m2v-refused-derivatives",
+    ),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::OtherForm),
+        b"m2v-refused-form",
+    ),
+    (
+        VariantRefusal::Structure(PartialThreadgroupsCause::TileFunction),
+        b"m2v-refused-tile",
+    ),
+    (VariantRefusal::Translator, REFUSED),
+];
 /// What a partial-threadgroups variant's translation file holds where the translator refused it
 /// for its predicated walk's vote word ([`VariantRefusal::VoteWord`]): bytes no lowering encodes
 /// to, nor [`REFUSED`] or [`OBSERVES`], and that a file cut short is not.
 pub(crate) const REFUSED_VOTE: &[u8] = b"m2v-refused-vote";
 /// What a partial-threadgroups variant's translation file holds where the translator answered
 /// that the kernel observes its threadgroup partition, until the variant is lowered over it:
-/// bytes no lowering encodes to, nor [`REFUSED`] or [`REFUSED_VOTE`], and that a file cut short is
+/// bytes no lowering encodes to, nor another marker, and that a file cut short is
 /// not. The file is named by the variant's `FunctionCompileKey`, which covers everything that changes the answer:
 /// the kernel's AIR, entry, constants and linked functions, its lowering inputs, the device
 /// profile's fingerprint and the translator's semantics version, which a change to the answer
 /// bumps. It is 12 bytes, written and counted as a lowering is, within the store's cap.
-const OBSERVES: &[u8] = b"m2v-observes";
+pub(crate) const OBSERVES: &[u8] = b"m2v-observes";
 /// The translations' directory, under a generation.
 const TRANSLATIONS: &str = "translations";
 /// The render contents' records' directory, under a generation.
 const RENDERS: &str = "renders";
 /// The first bytes of a render content's record: its layout's name and version.
-const RECORD: &[u8; 8] = b"m2vrndr1";
+const RECORD: &[u8; 8] = b"m2vrndr2";
 /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
-/// descriptor's key, two stages of a tag and a digest each, and the checksum.
-pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 2 * 33 + 8;
+/// descriptor's key, three stages of a tag and a digest each, and the checksum.
+pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 3 * 33 + 8;
 /// The directory, under a generation, an earlier version kept a file of pipeline data per
 /// `VkPipeline` in: removed where it is found.
 const PIPELINES: &str = "pipelines";
@@ -278,6 +309,9 @@ pub(crate) struct Store {
     /// The times the store read the state file outside its lock.
     #[cfg(test)]
     pub(crate) state_reads: AtomicUsize,
+    /// The times a lookup opened, or tried to open, a file under a generation.
+    #[cfg(test)]
+    pub(crate) file_opens: AtomicUsize,
 }
 
 impl Store {
@@ -318,6 +352,8 @@ impl Store {
             listings: AtomicUsize::new(0),
             #[cfg(test)]
             state_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            file_opens: AtomicUsize::new(0),
         });
         store.meet();
         if let Some(state) = store.current() {
@@ -383,15 +419,33 @@ impl Store {
         file: &str,
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        self.lookup(file, None, decode, true)
+        self.lookup(file, |_| true, decode, true)
     }
 
     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
     /// theirs; a file that differs stays.
     pub(crate) fn holds(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
-        let len = Some(bytes.len() as u64);
-        self.lookup(file, len, |held| (held == bytes).then_some(()), false)
-            .is_some()
+        self.holds_one(file, &[((), bytes)]).is_some()
+    }
+
+    /// Which of `markers` the directory holds as `file`, by the tag beside it: one lookup of the
+    /// file, read only where its length is a marker's; a file that differs stays.
+    pub(crate) fn holds_one<T: Copy>(
+        self: &Arc<Self>,
+        file: &str,
+        markers: &[(T, &[u8])],
+    ) -> Option<T> {
+        let fits = |held: u64| {
+            markers
+                .iter()
+                .any(|&(_, marker)| marker.len() as u64 == held)
+        };
+        let find = |held: &[u8]| {
+            (markers.iter())
+                .find(|&&(_, marker)| marker == held)
+                .map(|&(tag, _)| tag)
+        };
+        self.lookup(file, fits, find, false)
     }
 
     /// Keeps `bytes` as `file` in young. False where they were not written: more than half the
@@ -452,7 +506,7 @@ impl Store {
     fn lookup<T>(
         self: &Arc<Self>,
         file: &str,
-        len: Option<u64>,
+        fits: impl Fn(u64) -> bool,
         decode: impl FnOnce(&[u8]) -> Option<T>,
         torn: bool,
     ) -> Option<T> {
@@ -460,7 +514,9 @@ impl Store {
         let mut decode = Some(decode);
         for (number, old) in [(young, false), (young.saturating_sub(1), true)] {
             let path = self.generation(number).join(file);
-            let bytes = match read_whole(&path, len) {
+            #[cfg(test)]
+            self.file_opens.fetch_add(1, Relaxed);
+            let bytes = match read_fitting(&path, &fits) {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Ok(Some(bytes)) => bytes,
                 Ok(None) | Err(_) => return None,
@@ -767,9 +823,15 @@ fn write_at(file: &File, buf: &[u8], at: u64) -> io::Result<()> {
 /// The bytes of the file at `path`, where they are `len` long (any length with none); `None`
 /// where they are not.
 pub(crate) fn read_whole(path: &Path, len: Option<u64>) -> io::Result<Option<Vec<u8>>> {
+    read_fitting(path, |held| len.is_none_or(|len| len == held))
+}
+
+/// The bytes of the file at `path` where `fits` takes its length; `None` where it does not, the
+/// file unread.
+fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
     let mut opened = File::open(path)?;
     let held = opened.metadata()?.len();
-    if len.is_some_and(|len| len != held) {
+    if !fits(held) {
         return Ok(None);
     }
     let mut bytes = vec![0; usize::try_from(held).map_err(|_| ErrorKind::OutOfMemory)?];
@@ -908,11 +970,15 @@ pub(crate) fn frame(data: &[u8]) -> [u8; 24] {
 }
 
 /// What a render content's record holds: the `FunctionCompileKey` digest of each of its
-/// functions' lowerings, `None` for a stage the descriptor gives compiled, or has not.
+/// functions' lowerings, `None` for a stage the descriptor gives compiled, or has not; and, on a
+/// device without the attachment feedback loop, of its fragment function's lowering for the no
+/// inputs form, where the content's reads an input attachment (`crate::render`'s `Bare`), else
+/// `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lowerings {
     pub(crate) vertex: Option<Hash256>,
     pub(crate) fragment: Option<Hash256>,
+    pub(crate) bare: Option<Hash256>,
 }
 
 /// The record of the render content of descriptor key digest `content` (the module's doc):
@@ -925,7 +991,7 @@ pub(crate) fn record_bytes(content: &Hash256, lowerings: &Lowerings) -> Vec<u8> 
     bytes.extend_from_slice(&SEMANTICS_VERSION.to_le_bytes());
     bytes.extend_from_slice(&ARTIFACT_FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(content);
-    for stage in [lowerings.vertex, lowerings.fragment] {
+    for stage in [lowerings.vertex, lowerings.fragment, lowerings.bare] {
         bytes.push(u8::from(stage.is_some()));
         bytes.extend_from_slice(&stage.unwrap_or_default());
     }
@@ -945,13 +1011,18 @@ pub(crate) fn read_record(bytes: &[u8], content: &Hash256) -> Option<Lowerings> 
     let (key, rest) = rest.split_first_chunk::<32>()?;
     let (vertex, rest) = recorded_stage(rest)?;
     let (fragment, rest) = recorded_stage(rest)?;
+    let (bare, rest) = recorded_stage(rest)?;
     (rest.is_empty()
         && magic == RECORD
         && u32::from_le_bytes(*semantics) == SEMANTICS_VERSION
         && u32::from_le_bytes(*format) == ARTIFACT_FORMAT_VERSION
         && key == content
         && u64::from_le_bytes(*sum) == checksum(body))
-    .then_some(Lowerings { vertex, fragment })
+    .then_some(Lowerings {
+        vertex,
+        fragment,
+        bare,
+    })
 }
 
 /// A stage of a record, its tag and digest, and the bytes after it; none for another tag, or a
@@ -1099,8 +1170,8 @@ struct Pipelines {
     current: Option<Arc<PipelineCache>>,
     /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
-    /// The size of the current cache's data when the blob was last written from it, or when it
-    /// was made: what the next write must grow past.
+    /// The size of the current cache's data when the blob was last written from it, or its write
+    /// skipped past the bound, or when it was made: what the next write must grow past.
     written: u64,
 }
 
@@ -1141,11 +1212,13 @@ fn keep(core: &Core, file: String, bytes: Vec<u8>) {
 /// Hands the translator's refusal of the lowering of key digest `key`, and `why`, to the reaper,
 /// as [`keep_translation`] does a lowering.
 pub(crate) fn keep_refusal(core: &Core, key: &[u8], why: VariantRefusal) {
-    let marker = match why {
-        VariantRefusal::VoteWord => REFUSED_VOTE,
-        VariantRefusal::Translator => REFUSED,
-    };
-    keep_translation(core, key, marker.to_vec());
+    keep_translation(core, key, refusal_marker(why).to_vec());
+}
+
+/// The marker [`REFUSALS`] keeps for `why`; [`REFUSED`] for a structure it holds none of.
+pub(crate) fn refusal_marker(why: VariantRefusal) -> &'static [u8] {
+    let kept = REFUSALS.iter().find(|&&(refusal, _)| refusal == why);
+    kept.map_or(REFUSED, |&(_, marker)| marker)
 }
 
 /// Hands the translator's answer that a kernel observes its threadgroup partition to the reaper,
@@ -1473,7 +1546,7 @@ impl Caches {
         self.header.get().copied()
     }
 
-    fn translation_file(key: &[u8]) -> String {
+    pub(crate) fn translation_file(key: &[u8]) -> String {
         format!("{TRANSLATIONS}/{}", hex(key))
     }
 
@@ -1500,8 +1573,10 @@ impl Caches {
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
         let file = Caches::translation_file(key);
+        let refusal = |bytes: &[u8]| REFUSALS.iter().any(|&(_, marker)| marker == bytes);
         let kept = self.store.as_ref()?.get(&file, |bytes| match bytes {
-            REFUSED | REFUSED_VOTE | OBSERVES => Some(None),
+            OBSERVES => Some(None),
+            marker if refusal(marker) => Some(None),
             lowering => decode(lowering).map(Some),
         });
         kept.flatten()
@@ -1531,16 +1606,17 @@ impl Caches {
     }
 
     /// Why the translator refused the lowering of key digest `key` on a device before, where it
-    /// did.
+    /// did: one lookup of its translation file, read only where its length is a marker's
+    /// ([`REFUSALS`]).
     pub(crate) fn refused(&self, key: &[u8]) -> Option<VariantRefusal> {
         let store = self.store.as_ref()?;
-        let file = Caches::translation_file(key);
-        if store.holds(&file, REFUSED_VOTE) {
-            return Some(VariantRefusal::VoteWord);
-        }
-        store
-            .holds(&file, REFUSED)
-            .then_some(VariantRefusal::Translator)
+        store.holds_one(&Caches::translation_file(key), &REFUSALS)
+    }
+
+    /// For the tests: the store on the cache directory, where there is one.
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
     }
 
     /// Whether the translator answered on a device before that the kernel whose
@@ -1757,6 +1833,8 @@ impl Caches {
         let path = self
             .blob_to_write()
             .filter(|_| size > written && size >= written.saturating_mul(2))?;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        counters.read_cache_data();
         // SAFETY: the cache is the device's.
         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
         Some((path, data, size))
@@ -1787,11 +1865,14 @@ impl Caches {
     }
 
     /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
-    /// `path`, where it is within the bound; past it, the write is skipped and counted.
+    /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
+    /// kept as the last written, so a later write of the same data (the drop's after the reaper's
+    /// last write) is neither read nor counted again.
     fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) {
         let len = data.len() as u64;
         if len > self.bound.load(Relaxed) {
             counters.count(Metric::PipelineCacheWritesSkipped);
+            lock(&self.pipelines).written = size;
             return;
         }
         if write_whole(path, &[&frame(data), data]).is_ok() {
@@ -1859,6 +1940,8 @@ impl Caches {
             counters.count(Metric::PipelineCacheWritesSkipped);
             return;
         }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        counters.read_cache_data();
         // SAFETY: as above.
         let data = unsafe { device.get_pipeline_cache_data(current.0) };
         drop(alone);
@@ -1882,6 +1965,8 @@ impl Caches {
             // SAFETY: the cache is the device's.
             let size = unsafe { data_size(device, current.0) };
             if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                counters.read_cache_data();
                 // SAFETY: the cache is the device's.
                 if let Ok(data) = unsafe { device.get_pipeline_cache_data(current.0) } {
                     self.write(path, &data, size, counters);

@@ -427,16 +427,20 @@ pub(super) fn environment(
 }
 
 /// The runtime's `error` as the executor's: the translator's refusal as the product's, a pixel
-/// format the runtime makes no image of on this device and a sample count it makes no texture of
-/// (`Limit::TextureSamples`, from the image format query) as the device's (`NotEnabled`), every
-/// other error a failure ([`execute_runtime`]).
+/// format the runtime makes no image of on this device, a sample count it makes no texture of
+/// (`Limit::TextureSamples`, from the image format query) and an object or mesh threadgroup within
+/// Metal's maximum and past the state's on this device (`Limit::MeshThreadgroupThreads`, from the
+/// stage's Vulkan work-group limits) as the device's (`NotEnabled`), every other error a failure
+/// ([`execute_runtime`]).
 pub(super) fn runtime_error(what: &str, error: rt::Error) -> ExecutorError {
     match error {
         rt::Error::Translation { error, .. } => product_refusal(&error),
         rt::Error::Unsupported(gap @ rt::Gap::TextureFormat { .. }) => {
             ExecutorError::NotSupported(NotSupported::NotEnabled(vec![format!("{what}: {gap}")]))
         }
-        rt::Error::Limit(limit @ rt::Limit::TextureSamples { .. }) => {
+        rt::Error::Limit(
+            limit @ (rt::Limit::TextureSamples { .. } | rt::Limit::MeshThreadgroupThreads { .. }),
+        ) => {
             ExecutorError::NotSupported(NotSupported::NotEnabled(vec![format!("{what}: {limit}")]))
         }
         rt::Error::Unsupported(gap) => ExecutorError::Failed(format!(
@@ -615,10 +619,7 @@ fn run(
     // What the dispatch changed around each guarded target.
     let escaped: BTreeMap<OutOfBoundsResource, GuardCount> = (buffers.iter())
         .filter_map(|(&index, placed)| {
-            Some((
-                OutOfBoundsResource::Buffer { binding: index },
-                placed.escaped()?,
-            ))
+            Some((guards::buffer_resource(case, index), placed.escaped()?))
         })
         .chain(members.iter().filter_map(|(&(owner, field), placed)| {
             let resource = OutOfBoundsResource::ArgumentBufferBuffer {
@@ -667,6 +668,7 @@ pub(super) fn ran(
         restricted_to: identity.restricted_to.clone(),
         modules: vec![module],
         artifact: None,
+        output_words: None,
     };
     ComputeRun {
         output,
@@ -784,9 +786,10 @@ fn descriptor(
         .with_specialized(true)
         .with_linked(linked);
     function.constants = case.constants.clone();
-    Ok(ComputePipelineDescriptor::new(StageSource::Function(
-        function,
-    )))
+    let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(function));
+    // The stage-input descriptor the oracle's `MTLComputePipelineDescriptor` holds.
+    descriptor.stage_input = case.stage_input.clone();
+    Ok(descriptor)
 }
 
 /// The pipeline state `make` makes, within the per-attempt ceilings ([`within_ceilings`]), the
@@ -1029,10 +1032,14 @@ fn dispatched(
                     .set_texture(Some(texture), index)
                     .map_err(fail("a texture"))?;
             }
-            for (&index, sampler) in &bound.samplers {
-                encoder
-                    .set_sampler_state(Some(sampler), index)
-                    .map_err(fail("a sampler"))?;
+            for (&index, (sampler, clamps)) in &bound.samplers {
+                match *clamps {
+                    None => encoder.set_sampler_state(Some(sampler), index),
+                    Some((min, max)) => {
+                        encoder.set_sampler_state_with_lod_clamps(Some(sampler), min, max, index)
+                    }
+                }
+                .map_err(fail("a sampler"))?;
             }
             for (index, table) in tables {
                 encoder
@@ -1057,6 +1064,12 @@ fn dispatched(
                 encoder
                     .set_imageblock_size(width, height)
                     .map_err(fail("the imageblock size"))?;
+            }
+            if let Some(region) = case.stage_in_region {
+                encoder.set_stage_in_region(rt::Region {
+                    origin: region.origin,
+                    size: region.size,
+                });
             }
             match dispatch {
                 rt::Dispatch::Threads(threads) => {
@@ -1114,13 +1127,15 @@ mod tests {
     use super::{rt, runtime_error};
     use crate::check::admission::{ExecutorError, NotSupported};
 
-    /// A pixel format the runtime makes no image of on the device is the device's refusal
-    /// (`NotEnabled`); another gap of the runtime fails
-    /// the row, as the case's structure classifies it as one the runtime runs.
+    /// A pixel format the runtime makes no image of on the device, and an object or mesh
+    /// threadgroup past the state's maximum on the device, are the device's refusal
+    /// (`NotEnabled`); another gap of the runtime fails the row, as the case's structure classifies
+    /// it as one the runtime runs.
     #[test]
     fn a_format_the_runtime_makes_no_image_of_is_the_devices_refusal() {
         let format = rt::Error::Unsupported(rt::Gap::TextureFormat {
             pixel_format: rt::PixelFormat::R8UnormSRGB,
+            cause: rt::TextureFormatCause::FormatQuery,
         });
         assert!(matches!(
             runtime_error("texture 1", format),
@@ -1129,10 +1144,23 @@ mod tests {
         ));
         let bytes = rt::Error::Unsupported(rt::Gap::TextureBytes {
             pixel_format: rt::PixelFormat::Depth32FloatStencil8,
+            cause: rt::TextureBytesCause::BothAspects,
         });
         assert!(matches!(
             runtime_error("texture 0 level 0", bytes),
             ExecutorError::Failed(_)
+        ));
+        let threads = rt::Error::Limit(rt::Limit::MeshThreadgroupThreads {
+            stage: rt::Stage::Mesh,
+            size: [256, 1, 1],
+            max: 128,
+            limit: rt::WorkGroupLimit::Invocations,
+            device: 128,
+        });
+        assert!(matches!(
+            runtime_error("the mesh draw", threads),
+            ExecutorError::NotSupported(NotSupported::NotEnabled(gaps))
+                if gaps.len() == 1 && gaps[0].starts_with("the mesh draw: ")
         ));
     }
 }

@@ -33,25 +33,28 @@ use crate::metal::format::{ExtendedRange, WordAttachment, WordField};
 use crate::metal::{CompareFunction, TextureWriteRoundingMode};
 use crate::pipeline::artifact::{
     ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
-    RenderPipeline, RuntimeDependency, SpecClause, SpecConstant, SpecTest, SpecializationLayout,
-    SpecializedNote, StageModule, StrategyCensus, StrategyUse,
+    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
+    StrategyCensus, StrategyUse,
 };
 use crate::pipeline::descriptor::TessellationDescriptor;
 use crate::pipeline::facts::{Mechanism, RuntimeFact};
 use crate::pipeline::graphics::{
-    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, InputAttachmentUse,
-    LineBandState, TessellationState,
+    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
+    TessellationState,
 };
 use crate::pipeline::interface::{
-    AccessSet, BufferForm, BufferKind, BufferSlot, CommandWrites, LevelReads, NumberedSampler,
-    PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SampledLevels,
-    SamplerArray, SamplerSlot, SlotInterface, StageDescriptor, StageInterface, StageSpec,
-    TessellationStage, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
+    AccessSet, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler, PatchDomain,
+    PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot, SlotInterface,
+    StageDescriptor, StageInterface, StageSpec, TessellationStage, TextureAccess, TextureSlot,
+    ThreadgroupArgument, Window,
 };
 use crate::pipeline::layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
-use crate::pipeline::lower_inputs::{ChannelWrite, ExtendedRangeColor, FactorLane, VertexFetch};
+use crate::pipeline::lower_inputs::{
+    ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor, FactorLane,
+    VertexFetch,
+};
 use crate::pipeline::stage_io::{
     CoverageLoop, CoverageLoopRefusal, DepthCompares, DepthMode, Interpolation as IoInterpolation,
     IoNumeric, IoRole, IoType, IoVariable, PulledInput, Sampling as IoSampling, StageBuiltin,
@@ -812,7 +815,7 @@ codec_struct! {
     SamplerDesc {
         mag_filter, min_filter, mipmap_mode, address_mode_u, address_mode_v, address_mode_w,
         mip_lod_bias, max_anisotropy, compare, min_lod, max_lod, border_color, reduction,
-        border_components, unnormalized,
+        border_components,
     }
     ComponentMapping { r, g, b, a }
 }
@@ -822,7 +825,7 @@ codec_struct! {
 codec_struct! {
     SlotRef { stage, class, index }
     ImageHandleClass { dim, arrayed, multisampled, sampled_type, depth_compare, access, format }
-    CombinedSampler { sampler, compare, integer, unnormalized }
+    CombinedSampler { sampler, compare, integer }
     ResourceSlot { stage, kind, index }
 }
 
@@ -836,50 +839,38 @@ codec_enum! {
     SampledType { Float, Sint, Uint, Uint64 }
     ImageAccess { Sampled, Storage }
     StorageFormatClass { NotStorage, Unknown, Format(f0) }
-    HandleClass { Image(f0), Sampler { compare, integer }, FunctionTable }
+    HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable }
     SyntheticBinding {
-        ArgumentTable, ExecutionStatus, RootTable, HandleTable, ConstantBlob, TessellationFactors, Imageblock,
-        SamplerTable,
-        FunctionTableDirectory,
-        PatchIndices,
-        ControlPointIndices,
-        TileMemory,
-        FunctionTableSnapshot,
+        Imageblock, FunctionTableDirectory, TileMemory, FunctionTableSnapshot,
     }
     ResourceKind {
-        Buffer, Texture, Sampler, Heap(f0), Synthetic(f0), InputAttachment(f0),
-        CombinedTextureSampler(f0), HeapSampler(f0), AccelerationStructure(f0), TileAttachment(f0),
-        TileMap, SeparateTexture(f0), SeparateSampler(f0),
-        SamplerArray { compare, integer },
+        Buffer, Heap(f0), Synthetic(f0), AccelerationStructure(f0), TileAttachment(f0),
+        InputAttachment(f0),
     }
     AccelerationStructureLevel { Primitive, Instance }
     SamplerRef { Slot(f0), Constexpr(f0) }
     SpecKey {
-        LocalSize(f0), FlatLocalSize, MultiRegion, TgLength(f0), Presence(f0), SampleCount,
+        LocalSize(f0), FlatLocalSize, MultiRegion, TgLength(f0), SampleCount,
         AmplificationCount, ImageblockWidth, ImageblockHeight,
-        RenderAreaWidth, RenderAreaHeight, OutOfBoundsAlpha(f0), BicubicTexels(f0),
-        SparseTexture(f0), SamplerState { slot, fields },
-        TgOffset(f0), TileThreadgroupLength, TileGridWidth, TextureSwizzle(f0),
+        RenderAreaWidth, RenderAreaHeight, TgOffset(f0),
+        TileThreadgroupLength, TileGridWidth,
         ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion, SamplerMinLevel(f0),
-        ConstantLanes(f0), BoundTexelFormat(f0), OffsetBaseAxes(f0), SamplerAnisotropy(f0),
-        NearestPixelSampler(f0), BoundSamplerWord(f0), StageInReach,
-        HeapRawTextures(f0), BorderTexels(f0), HeapNanFamilies(f0), DeepThreadgroup,
-        WorkgroupSize(f0),
+        DeepThreadgroup,
+        WorkgroupSize(f0), TexelBufferWords { stage, handles },
     }
     PushField {
-        RootTableAddress, ExecutionStatusAddress, DispatchRegion, BaseVertexInstance,
+        RootTableAddress, DispatchRegion, BaseVertexInstance,
         SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegion,
         TessellationFactorOffset, TessellationFactorInstanceStride, TessellationFactorScale,
-        TextureLevels(f0), InstanceCount(f0), CommandRecordsAddress, ReplayRegionAddress,
-        IndexCapacity, ViewportCount, RenderTargetArrayLength,
-        PatchIndexOffset, PatchIndexBound, ControlPointIndexOffset, StageInStride(f0),
+        TextureLevels(f0), InstanceCount(f0), ReplayRegionAddress,
+        ViewportCount, RenderTargetArrayLength,
+        PatchIndexOffset, PatchIndexBound, StageInStride(f0),
         AmplificationId, AmplificationLayerOffset, AmplificationViewportOffset,
         DepthClampRange,
         CaptureLayout,
         CaptureIndexAddress,
         TextureIntegerChannels(f0),
         BicubicTexels(f0),
-        HalfBlendColor,
         VerticesPerPrimitive,
         MergedDrawAddress,
         AlphaTestReference,
@@ -897,6 +888,11 @@ codec_enum! {
         IndirectBase,
         TextureLevelBase(f0),
         StencilBit,
+        PatchIndexAddress,
+        ControlPointIndexAddress,
+        DepthRangeFold,
+        GroupCountsAddress,
+        FetchedPlane { color },
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -1043,15 +1039,15 @@ codec_enum! {
         MaxSubgroupSize, MaxPushConstantsSize, MaxPushDescriptors, MaxBoundDescriptorSets,
         MaxPerStageDescriptorSamplers, MaxPerStageDescriptorUniformBuffers,
         MaxPerStageDescriptorStorageBuffers, MaxPerStageDescriptorSampledImages,
-        MaxPerStageDescriptorStorageImages, MaxPerStageDescriptorInputAttachments,
-        MaxPerStageResources, MaxDescriptorSetSamplers, MaxDescriptorSetUniformBuffers,
+        MaxPerStageDescriptorStorageImages, MaxPerStageResources, MaxDescriptorSetSamplers, MaxDescriptorSetUniformBuffers,
         MaxDescriptorSetStorageBuffers, MaxDescriptorSetSampledImages,
-        MaxDescriptorSetStorageImages, MaxDescriptorSetInputAttachments,
+        MaxDescriptorSetStorageImages,
         MaxDescriptorSetUpdateAfterBindSamplers, MaxDescriptorSetUpdateAfterBindSampledImages,
         MaxDescriptorSetUpdateAfterBindStorageImages,
         MaxPerStageDescriptorUpdateAfterBindSamplers,
         MaxPerStageDescriptorUpdateAfterBindSampledImages,
         MaxPerStageDescriptorUpdateAfterBindStorageImages, MaxPerStageUpdateAfterBindResources,
+        MaxUpdateAfterBindDescriptorsInAllPools,
         MaxStorageBufferRange, MaxUniformBufferRange, MinStorageBufferOffsetAlignment,
         MinUniformBufferOffsetAlignment, MinTexelBufferOffsetAlignment, MaxTexelBufferElements,
         MaxSamplerLodBias, MaxSamplerAnisotropy, MinTexelOffset, MaxTexelOffset,
@@ -1105,15 +1101,11 @@ codec_enum! {
 codec_struct! {
     CommandWrites { operations, primitive_types, kinds }
     StageInterface {
-        stage, slots, threadgroup, push, descriptors, spec, needs_pointer_translation,
-        needs_handle_translation, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
+        stage, slots, threadgroup, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
-        numbered_samplers, own_pixel_textures, level_reads,
-        private_bytes, sampler_arrays,
+        numbered_samplers, own_pixel_textures,
+        private_bytes, handle_float_images, in_place_colors, in_place_textures,
     }
-    SamplerArray { slot, samplers }
-    LevelReads { slot, any, named, lowest_read, sampled }
-    SampledLevels { sampler, highest_lod_bits, lowest_lod_bits, computed }
     TessellationStage { domain, control_points }
     TessellationDescriptor {
         max_tessellation_factor, partition_mode, factor_format, factor_step_function,
@@ -1125,22 +1117,29 @@ codec_struct! {
     SamplerSlot { compare, coordinate_sensitive }
     AccessSet { read, write }
     StageDescriptor { slot, ty, count }
-    StageSpec { key, size, default, unread_bits }
+    StageSpec { key, size, default }
     PushPlacement { stage, fields, push_range, argument_table_size, tail_word }
     PlacedField { field, loc, size }
     ThreadgroupArgument { stage, index, alignment }
     StageIo {
         inputs, outputs, builtins, pulled, stage_in, multisampled, varyings_at_pixel,
         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
-        early_fragment_tests, extended_range_colors, unattached_colors, sample_mask,
+        early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
+        sample_mask,
         rotated_colors, rotated_factors, rotated_blends, decoded_fetches,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
         word_colors, alpha_in_red_colors, alpha_test, depth_compares,
+        mismatched_component_counts,
     }
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
     ExtendedRangeColor { form, blended, nearest_even }
+    ExtendedUnormColor { pixel_format, blend, plane }
+    ExtendedUnormBlend {
+        source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
+        alpha_operation,
+    }
     PulledInput { index, ty, fetch }
     StageInInput { index, ty, fetch }
     StageInFetch { format, buffer_index, offset, stride, step_function, step_rate, index }
@@ -1199,11 +1198,9 @@ codec_enum! {
     RuntimeFact {
         ThreadsPerThreadgroup, ThreadgroupMemoryLength { index },
         LocalSizeConstraint { multiple }, LocalSizeLimits, DispatchGrid, IndirectGroupCount,
-        ResourcePresence { slot }, SampleCount, StorageTextureFormat { slot },
-        SamplerCoordinates { slot }, SamplerReduction { slot }, ImageViewShape { slot },
+        SampleCount, ImageViewShape { slot },
         VertexFetch { attr }, VertexBufferStride { layout }, BaseVertexInstance,
-        DeviceAddresses { slot }, BufferRangeLimit { slot }, TexelBufferRange { slot },
-        FramebufferFetch { color }, ExecutionStatus, HeapNumericType { class },
+        DeviceAddresses { slot }, FramebufferFetch { color },
         SimdgroupEmulation { bytes_per_simdgroup, arena }, AmplificationCount,
         EmulatedSimdgroups,
         ImageblockSize { cell_bytes },
@@ -1211,24 +1208,14 @@ codec_enum! {
         StageInStride { layout },
         TileFunction, TileAttachmentFormat { color, format },
         StorageTextureNumericType { slot },
-        OutOfBoundsAlpha { slot },
-        BicubicTexels { slot },
-        StorageTextureLevels { slot },
-        StorageTextureLevelViews { slot },
-        SparseTexture { slot, sparse_arm, tile_map },
         AccelerationStructureInstanceCount { slot },
-        PredicationVote, SrgbTexture { slot },
-        ViewportCount,
+        PredicationVote, ViewportCount,
         AliasedImageblock { data_size },
         CallStackDepth { depth },
         OpenClMode,
-        OpenClLineTexture { slot },
-        RowLockstep,
         FlatGrid,
         CallThreadgroups,
-        SparseTextureWrites { slot, atomic },
         TileThreadgroupMemory { index },
-        TextureSwizzle { slot },
         TileImageblock { data_size, alignment },
         AmplificationDraws { layered, viewports },
         FoldedGroups,
@@ -1237,40 +1224,26 @@ codec_enum! {
         DroppedColor { color },
         DepthClampRange,
         RotatedWeights,
-        ConstantLanes { slot },
         FunctionTableRange { addressed },
         TileThreadgroup { tile_sized },
-        ConstexprSampled { slot, modes },
-        CubicSampler { slot },
-        CubicArgumentSampler { stage },
-        HeapRawSamples { stage, sampler },
-        CrossClassReads { slot },
-        StorageTextureWriteRounding { slot, halves },
-        HeapWriteRounding { stage, halves },
-        HeapCrossClassNeutral { stage, class, every_member },
-        HeapResidency { stage },
-        HeapStorageReads { stage, class },
-        AnisotropicSampler { slot },
-        StorageTextureIntegerChannels { slot },
         ObjectThreadgroupArena { static_bytes, payload },
         MergedDraws,
         QuadPrimitiveIds,
         PrivateList,
         PartialObjectThreadgroups,
-        BorderTexels { slot },
         RegionViewports,
         PartialThreadgroups,
-        TexelBufferParts { slot },
         AddressAlignment { slot, align },
         GridTiles,
         PrivateArena { slot_bytes },
         StencilBitDraws,
         RobustStorageBuffers,
+        DepthRangeFold,
     }
     Mechanism {
         Specialization, Variant, PushConstant, DynamicState, DynamicStateOrPushConstant,
         Builtin, PlanTimeCheck, BinderView, KeyProjection, RegionSelected,
-        SyntheticBinding, RenderPassContract, None, PipelineStateOrPushConstant,
+        RenderPassContract, None, PipelineStateOrPushConstant,
         PipelineState,
     }
 }
@@ -1280,8 +1253,8 @@ codec_enum! {
 codec_struct! {
     RelocatableModule { words, relocs, requirements }
     FunctionArtifact {
-        key, module, interface, facts, subgroup, reconvergence, precision, strategies, blob,
-        requirements, variant_bits, profile, kernel, reflection, slot_writes, specialized, stats,
+        key, module, interface, facts, subgroup, reconvergence, precision, strategies,
+        requirements, variant_bits, profile, kernel, reflection, slot_writes, stats,
     }
     StageReflection { bindings, attributes }
     SlotWrite { name, parameter, binding_type, index, count, used, access, writes }
@@ -1318,15 +1291,11 @@ codec_struct! {
     }
     StageModule {
         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
-        reconvergence, precision_notes, strategies, constant_blob, rounded_colors,
-        specialized_notes, own_pixel_textures, level_reads,
-        private_bytes, stats,
+        reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
+        private_bytes, stats, in_place_colors, in_place_textures,
     }
-    SpecializedNote { note, when }
-    SpecClause { all }
-    SpecTest { key, mask, bits, equal }
     SpecializationLayout { constants }
-    SpecConstant { id, key, size, default, unread_bits }
+    SpecConstant { id, key, size, default }
     RuntimeDependency { fact, mechanism }
     ComputePipelineMetalInfo {
         max_total_threads_per_threadgroup, thread_execution_width,
@@ -1334,16 +1303,15 @@ codec_struct! {
         metal_max_total_threads_per_threadgroup,
     }
     PipelineInterface {
-        slots, threadgroup, needs_pointer_translation, needs_handle_translation, push,
+        slots, threadgroup, push,
         reaches_command_buffers, command_writes, texture_writing_stages,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures, writes_memory,
-        numbered_samplers, stage_in,
+        numbered_samplers, stage_in, handle_float_images,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }
     DescriptorBinding {
-        binding, ty, count, stages, source, immutable_sampler, flags, variables,
-        immutable_samplers,
+        binding, ty, count, stages, source, flags, variables,
     }
     PushConstantRange { stages, offset, size }
     VertexInputState { bindings, attributes, pulled }
@@ -1352,12 +1320,13 @@ codec_struct! {
     PulledAttribute { attribute, buffer_index, format, offset, step_function, step_rate, stride }
     GraphicsState {
         topology, color_attachments, depth_format, stencil_format, rasterization_samples,
-        alpha_to_coverage, alpha_to_one, rasterizer_discard, dynamic_states, input_attachments,
+        alpha_to_coverage, alpha_to_one, rasterizer_discard, dynamic_states,
         max_vertex_amplification_count, declares_layer,
         tessellation, vertex_writes_memory, writes_viewport_index, writes_point_size, writes_depth,
         reads_barycentric_coord, reads_primitive_id, interpolates_at_sample,
         fragment_writes_memory, color_outputs,
         sample_mask, logic_op, line_band,
+        max_total_threads_per_object_threadgroup, max_total_threads_per_mesh_threadgroup,
     }
     TessellationState {
         patch_control_points, domain, control_points, factor_step_function, push_offset,
@@ -1366,7 +1335,6 @@ codec_struct! {
     LineBandState { push_offset, primitive }
     ColorAttachmentState { format, write_mask, blend }
     BlendState { src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op }
-    InputAttachmentUse { color_index, input_attachment_index, format_class }
 }
 
 codec_enum! {
@@ -1376,7 +1344,7 @@ codec_enum! {
     SlotWriteGap { UnresolvedIndex, UnmeasuredPayloadStage, MemberRole }
     BandPrimitive { Lines, Triangles }
     PrecisionNote {
-        F16FmaDoubleRounding, F16IntConvDoubleRounding, GradFromBias,
+        F16FmaDoubleRounding, GradFromBias,
         DeviceTranscendentals, ReductionOrder, DeviceDenormals,
         PixelSamplerScaling, DeviceArithmetic, DeviceSignedZeroInfNan, DeviceRayIntersection,
         FastMathRewrites,
@@ -1385,7 +1353,6 @@ codec_enum! {
         Fp8Value,
         MultisamplePosition,
         BicubicFilterArithmetic,
-        SparseResidency,
         DeviceNanEncoding,
         RestrictedDepthRange,
         CubeGradientFootprint,
@@ -1403,8 +1370,6 @@ codec_enum! {
         LinkedSamplerNumbering,
         ArgumentPixelSamplerScaling,
         HalfOutputPrecision,
-        AnisotropicFilter,
-        DeviceAnisotropicFilter,
         DevicePointSize,
         ClippedCoverageSplit,
         LoopedSampleOutputs,
@@ -1449,14 +1414,16 @@ codec_enum! {
         VertexSimdgroupGrouping,
         RestrictedDepthUpload,
         StencilOutputOverlap,
+        DeviceHalfDenormals,
+        RoundedSampleDepthCopy,
+        ExtendedRangeBlend,
+        ExtendedRangeBlendWindow,
+        PlaneSampleConversion,
+        ExtendedRangeFetch,
     }
     BindingSource {
-        Buffer(f0), Texture(f0), Sampler(f0), CombinedTextureSampler { texture, sampler },
-        Synthetic { stage, binding }, Heap(f0), InputAttachment(f0), HeapSampler { stage, sampler },
-        AccelerationStructure { slot, level }, TileAttachment(f0), TileMap(f0),
-        SeparateTexture { texture, sampler }, SeparateSampler { stage, sampler },
-        SamplerArray { stage, compare, integer },
-        IdentityArray,
+        Buffer(f0), Synthetic { stage, binding }, IdentityArray,
+        AccelerationStructure { slot, level }, TileAttachment(f0), InputAttachment(f0),
     }
     VertexStride { Static(f0), PerBind }
 }

@@ -8,7 +8,7 @@ use crate::floor::{
     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
     MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
-    DEVICE_EXTENSIONS, DYNAMIC_STATE_EPILOGS, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
     INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
     OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
     PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY,
@@ -140,14 +140,14 @@ pub(super) fn at_the_floor() -> Queried {
             .timestamp_compute_and_graphics(true)
             .standard_sample_locations(true),
         vulkan12: vk::PhysicalDeviceVulkan12Properties::default()
-            .max_per_stage_descriptor_update_after_bind_sampled_images(2 * 65_536)
-            .max_descriptor_set_update_after_bind_sampled_images(2 * 65_536)
+            .max_per_stage_descriptor_update_after_bind_sampled_images(3 * 65_536)
+            .max_descriptor_set_update_after_bind_sampled_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_storage_images(3 * 65_536)
             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
             .max_descriptor_set_update_after_bind_samplers(3 * 8000)
-            .max_per_stage_update_after_bind_resources(5 * 65_536 + 8)
-            .max_update_after_bind_descriptors_in_all_pools(5 * 65_536 + 3 * 8000),
+            .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
+            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -183,8 +183,9 @@ fn with_indirect_commands() -> Queried {
 }
 
 /// Indirect command buffers come with both extensions and both features, enabled together, and
-/// the device's limits; a device short of either feature, of the Vulkan index buffer input mode or
-/// of a command's 536 bytes gets neither extension and neither feature, and stays above the floor.
+/// the device's limits, the tessellation stages among them where the device's stages hold them; a
+/// device short of either feature, of the Vulkan index buffer input mode or of a command's 560
+/// bytes gets neither extension and neither feature, and stays above the floor.
 #[test]
 fn indirect_commands_take_both_extensions_or_neither() {
     let capabilities = decide(&with_indirect_commands()).expect("above the floor");
@@ -195,8 +196,15 @@ fn indirect_commands_take_both_extensions_or_neither() {
             tokens: 16,
             token_offset: 2047,
             stride: 2048,
+            tessellation_stages: false,
         })
     );
+    let mut tessellating = with_indirect_commands();
+    tessellating.generated_commands.supported_shader_stages = crate::dgc::PATCH_STAGES;
+    let limits = decide(&tessellating)
+        .expect("above the floor")
+        .indirect_commands;
+    assert_eq!(limits.map(|l| l.tessellation_stages), Some(true));
     for name in INDIRECT_COMMANDS {
         assert!(capabilities.extensions.contains(name), "{name:?} enabled");
     }
@@ -789,18 +797,18 @@ fn each_low_limit_is_named() {
         (
             |d| {
                 d.vulkan12
-                    .max_per_stage_descriptor_update_after_bind_sampled_images = 2 * 65_536 - 1
+                    .max_per_stage_descriptor_update_after_bind_sampled_images = 3 * 65_536 - 1
             },
             "maxPerStageDescriptorUpdateAfterBindSampledImages",
-            2 * 65_536,
+            3 * 65_536,
         ),
         (
             |d| {
                 d.vulkan12
-                    .max_descriptor_set_update_after_bind_sampled_images = 2 * 65_536 - 1
+                    .max_descriptor_set_update_after_bind_sampled_images = 3 * 65_536 - 1
             },
             "maxDescriptorSetUpdateAfterBindSampledImages",
-            2 * 65_536,
+            3 * 65_536,
         ),
         (
             |d| {
@@ -837,14 +845,14 @@ fn each_low_limit_is_named() {
             4000,
         ),
         (
-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 5 * 65_536 + 7,
+            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 7,
             "maxPerStageUpdateAfterBindResources",
-            5 * 65_536 + 8,
+            6 * 65_536 + 8,
         ),
         (
-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 5 * 65_536 + 23_999,
+            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 23_999,
             "maxUpdateAfterBindDescriptorsInAllPools",
-            5 * 65_536 + 24_000,
+            6 * 65_536 + 24_000,
         ),
         (
             |d| d.limits.max_compute_work_group_invocations = 1023,
@@ -1699,6 +1707,66 @@ fn barycentrics_are_enabled_where_listed_and_reported() {
     assert_eq!(answer(&device), (false, false), "reported, not listed");
 }
 
+/// A device that lists `VK_EXT_mesh_shader` and reports `taskShader`, `meshShader` and
+/// `multiDrawIndirect` is given the extension and all three, and the translator sees them; one
+/// that lacks any one of the three, or reports them without listing the extension, is given none
+/// of them, so the extension is named among those enabled only with its stages. `drawIndirectCount`
+/// is not among them: a device without it is given the mesh stages.
+#[test]
+fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
+    use crate::floor::{shader_enables, MESH_EXTENSIONS, MESH_STAGES};
+    use metal2vulkan::device::{VkExtension, VkFeature};
+    let answer = |device: &Queried| {
+        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+        let enables = shader_enables(&capabilities);
+        let enabled = (MESH_EXTENSIONS.iter())
+            .filter(|name| capabilities.extensions.contains(name))
+            .count();
+        let features = (MESH_STAGES.iter())
+            .filter(|feature| holds(&capabilities.features, feature))
+            .count();
+        let stated = [
+            VkFeature::TaskShader,
+            VkFeature::MeshShader,
+            VkFeature::MultiDrawIndirect,
+        ]
+        .iter()
+        .filter(|feature| enables.features.contains(feature))
+        .count();
+        assert_eq!(stated, features, "features stated");
+        assert_eq!(
+            usize::from(enables.extensions.contains(&VkExtension::ExtMeshShader)),
+            enabled,
+            "extension stated"
+        );
+        (enabled, features)
+    };
+    let reported = |device: &mut Queried| {
+        device.features.mesh.task_shader = vk::TRUE;
+        device.features.mesh.mesh_shader = vk::TRUE;
+        device.features.core.multi_draw_indirect = vk::TRUE;
+    };
+    let mut device = at_the_floor();
+    assert_eq!(answer(&device), (0, 0), "at the floor");
+    reported(&mut device);
+    assert_eq!(answer(&device), (0, 0), "reported, not listed");
+    device
+        .extensions
+        .push(ash::ext::mesh_shader::NAME.to_owned());
+    assert_eq!(answer(&device), (1, 3), "listed and reported");
+    device.features.vulkan12.draw_indirect_count = vk::FALSE;
+    assert_eq!(answer(&device), (1, 3), "without drawIndirectCount");
+    for lacking in MESH_STAGES {
+        let mut device = at_the_floor();
+        device
+            .extensions
+            .push(ash::ext::mesh_shader::NAME.to_owned());
+        reported(&mut device);
+        *(lacking.field)(&mut device.features) = vk::FALSE;
+        assert_eq!(answer(&device), (0, 0), "without {}", lacking.member);
+    }
+}
+
 /// A device that lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage` is
 /// given the extension, `VK_EXT_custom_border_color` (which it requires: Vulkan's
 /// `VUID-vkCreateDevice-ppEnabledExtensionNames-01387`), and both its features; one that lists it
@@ -1813,38 +1881,51 @@ fn the_fault_report_is_enabled_where_listed_and_reported() {
 }
 
 /// A device that lists `VK_EXT_extended_dynamic_state` is given it, and `extendedDynamicState`
-/// where it reports it: RADV of Mesa 26.3.1 makes the cache of the fragment epilogs a depth or
-/// stencil output under a dynamic test enable draws through only with that feature (or a few
-/// others) enabled, and without it crashes at such a draw. One that reports the feature without
-/// listing the extension is given neither.
+/// where it reports it, and the translator is told of each that is enabled; one that reports the
+/// feature without listing the extension is given neither. RADV of Mesa 26.3.1 makes the cache of
+/// the fragment epilogs that a depth or stencil output under a dynamic test enable draws through
+/// only on a device that enables this feature or one of a few others.
 #[test]
 fn the_extended_dynamic_state_is_enabled_where_listed_and_reported() {
+    use crate::floor::shader_enables;
+    use metal2vulkan::device::{VkExtension, VkFeature};
     let name = ash::ext::extended_dynamic_state::NAME;
     let answer = |device: &Queried| {
         let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+        let enables = shader_enables(&capabilities);
         (
             capabilities.extensions.contains(&name),
-            capabilities
-                .features
-                .extended_dynamic_state
-                .extended_dynamic_state
-                == vk::TRUE,
+            (capabilities.features.extended_dynamic_state).extended_dynamic_state == vk::TRUE,
+            enables
+                .extensions
+                .contains(&VkExtension::ExtExtendedDynamicState),
+            enables.features.contains(&VkFeature::ExtendedDynamicState),
         )
     };
     let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false), "at the floor");
-    device
-        .features
-        .extended_dynamic_state
-        .extended_dynamic_state = vk::TRUE;
-    assert_eq!(answer(&device), (false, false), "reported, not listed");
+    assert_eq!(
+        answer(&device),
+        (false, false, false, false),
+        "at the floor"
+    );
+    (device.features.extended_dynamic_state).extended_dynamic_state = vk::TRUE;
+    assert_eq!(
+        answer(&device),
+        (false, false, false, false),
+        "reported, not listed"
+    );
     device.extensions.push(name.to_owned());
-    assert_eq!(answer(&device), (true, true), "listed and reported");
-    device
-        .features
-        .extended_dynamic_state
-        .extended_dynamic_state = vk::FALSE;
-    assert_eq!(answer(&device), (true, false), "listed, not reported");
+    assert_eq!(
+        answer(&device),
+        (true, true, true, true),
+        "listed and reported"
+    );
+    (device.features.extended_dynamic_state).extended_dynamic_state = vk::FALSE;
+    assert_eq!(
+        answer(&device),
+        (true, false, true, false),
+        "listed, not reported"
+    );
 }
 
 /// A device that lists `VK_KHR_maintenance8` and reports `maintenance8` has both enabled, and the
@@ -1873,21 +1954,13 @@ fn a_run_time_texel_offset_is_the_sample_s_operand_where_maintenance8_is_reporte
     assert_eq!(answer(&device), (true, true, true, true, true));
 }
 
-/// A device reads attachments where its descriptor limits hold the sampled-texture array's second
-/// elements: through the attachment feedback loop where it lists
+/// Every device at the floor reads attachments, whose limits hold the sampled-texture array's
+/// second elements: through the attachment feedback loop where it lists
 /// `VK_EXT_attachment_feedback_loop_layout` and reports its feature, which device creation then
 /// enables, with no other extension (its dynamic state is never enabled, listed or not), and
-/// through a copy of the image where it does not, enabling neither. A device without the room
-/// reads no attachment, whatever it reports.
+/// through a copy of the image where it does not, enabling neither.
 #[test]
 fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhere() {
-    let roomy = |device: &mut Queried| {
-        let descriptors = &mut device.vulkan12;
-        descriptors.max_per_stage_descriptor_update_after_bind_sampled_images = 3 * 65_536;
-        descriptors.max_descriptor_set_update_after_bind_sampled_images = 3 * 65_536;
-        descriptors.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8;
-        descriptors.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 3 * 8000;
-    };
     let looped = |device: &mut Queried| {
         (device.extensions).push(ash::ext::attachment_feedback_loop_layout::NAME.to_owned());
         device
@@ -1912,35 +1985,21 @@ fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhe
         )
     };
     let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false, 0, 0), "at the floor");
-    looped(&mut device);
-    assert_eq!(
-        answer(&device),
-        (false, false, 0, 0),
-        "no room, the loop reported"
-    );
-    let mut device = at_the_floor();
-    roomy(&mut device);
-    assert_eq!(
-        answer(&device),
-        (true, false, 0, 0),
-        "room, no loop: the copy"
-    );
+    assert_eq!(answer(&device), (true, false, 0, 0), "no loop: the copy");
     device
         .extensions
         .extend((ATTACHMENT_READ_EXTENSIONS.iter()).map(|&name| name.to_owned()));
     assert_eq!(
         answer(&device),
         (true, false, 0, 0),
-        "room, the extensions listed and the features unreported: the copy"
+        "the extensions listed and the features unreported: the copy"
     );
     let mut device = at_the_floor();
-    roomy(&mut device);
     looped(&mut device);
     assert_eq!(
         answer(&device),
         (true, true, 1, 1),
-        "room and the layout extension alone: the loop"
+        "the layout extension alone: the loop"
     );
     device.extensions.push(dynamic.to_owned());
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
@@ -2119,6 +2178,11 @@ fn the_readme_states_the_floor() {
                 .iter()
                 .map(|name| (name, "device, with indirect command buffers")),
         )
+        .chain(
+            crate::floor::MESH_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, with the mesh stages")),
+        )
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
     assert_eq!(stated, code, "the README's extensions");
@@ -2174,8 +2238,12 @@ fn the_readme_states_the_floor() {
             PIPELINE_ROBUSTNESS,
         ),
         (
-            ["Dynamic-state-epilog feature", "Structure", "Used for"],
-            DYNAMIC_STATE_EPILOGS,
+            ["Extended-dynamic-state feature", "Structure", "Used for"],
+            EXTENDED_DYNAMIC_STATE,
+        ),
+        (
+            ["Mesh-stage feature", "Structure", "Used for"],
+            crate::floor::MESH_STAGES,
         ),
     ] {
         let stated: BTreeSet<(String, String)> = table(&section, &header)
@@ -2363,6 +2431,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             mut maintenance8,
             mut pipeline_robustness,
             mut extended_dynamic_state,
+            mut mesh,
         } = capabilities.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
@@ -2420,6 +2489,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         }
         if enabled(ash::ext::extended_dynamic_state::NAME) {
             features = features.push_next(&mut extended_dynamic_state);
+        }
+        if enabled(ash::ext::mesh_shader::NAME) {
+            features = features.push_next(&mut mesh);
         }
         let extensions: Vec<*const c_char> = capabilities
             .extensions
@@ -2524,6 +2596,11 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         println!(
             "floor: {name}: attachment reads {}, through the feedback loop {}",
             capabilities.attachment_reads, capabilities.feedback_loop
+        );
+        println!(
+            "floor: {name}: created with VK_EXT_extended_dynamic_state {}, extendedDynamicState {}",
+            (capabilities.extensions).contains(&ash::ext::extended_dynamic_state::NAME),
+            (capabilities.features.extended_dynamic_state).extended_dynamic_state == vk::TRUE
         );
     }
     drop(runtime);

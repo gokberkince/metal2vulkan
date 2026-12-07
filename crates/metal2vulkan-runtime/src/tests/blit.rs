@@ -10,9 +10,12 @@
 //!   axis of fewest, each no thicker than the shift there, the far end of the shift first; so do
 //!   regions of two textures in place over one buffer whose bytes meet, each shift that from a
 //!   destination row to a source row on its bytes, and where no axis cuts them so they are
-//!   `Gap::OverlappingCopy`, while rows that interleave or other bytes copy whole; so are two
-//!   textures whose memory meets where one is placed in a heap, though not two slices of one; a
-//!   level, slice or region outside a texture or off its block grid is `Refusal::TextureRegion`;
+//!   `Gap::OverlappingCopy`, while rows that interleave or other bytes copy whole; so is a whole
+//!   level into a whole level of two textures placed in a heap whose memory meets, which Metal's
+//!   validation takes, while any other copy between two textures whose memory meets where one is
+//!   placed in a heap is `Refusal::AliasingCopy`, as Metal's validation stops it, though not one
+//!   between two slices of one; a level, slice or region outside a texture or off its block grid
+//!   is `Refusal::TextureRegion`;
 //!   a size of 0 on an axis a texture lacks copies one texel there, and on another copies
 //!   nothing; a 3D texture's image copies to and from a 2D slice.
 //! - Under a device cfg, on every device of the cfg's kind: the bytes of a level of a 2D texture
@@ -35,21 +38,26 @@
 //!   count of texels apart; what Metal's validation stops is `Refusal::BufferCopyLayout`, and an
 //!   offset or row stride a copy command cannot address `Gap::BufferCopyAlignment`. A region whose
 //!   bytes meet those of a texture in place over the buffer copies in slabs as two textures over
-//!   one buffer do, either way, its own texels copying nothing, and where no axis cuts them so,
-//!   or where a texture placed in a heap holds bytes of the region, is `Gap::OverlappingCopy`.
+//!   one buffer do, either way, its own texels copying nothing, and where no axis cuts them so
+//!   is `Gap::OverlappingCopy`; one where a texture placed in a heap holds bytes of the region
+//!   is `Refusal::AliasingCopy`, as Metal's validation stops it.
 //!   Under a device cfg: such regions a row on and back and within the rows, into the texture
 //!   and out of it, leave the source's bytes from before the copy at one barrier more a slab
-//!   after the first, and the refused shape records nothing and is counted; so are copies between
-//!   heap textures, and a heap buffer and a texture, whose memory meets, while ones apart run.
+//!   after the first, and the refused shape records nothing and is counted; copies between heap
+//!   textures, and a heap buffer and a texture, whose memory meets record nothing, the whole
+//!   level's gap counted, while ones apart run.
 //!   Bytes from a buffer land in a mipmap level, a slice of a 1D array and BC1 blocks, and a
 //!   slice's and a 3D region's bytes land in buffers at padded strides, everything around each
 //!   region kept and each result plain Metal's (job m3-max-43555); one copy into a Shared buffer
 //!   alone is one submission and three barriers, the segment's end reaching the host, and copies
 //!   no byte of the runtime's own.
 //! - A copy between buffers takes ranges inside both buffers (`Refusal::BufferCopyRange`), at any
-//!   offsets and of any size, and a source and a destination that share no byte
-//!   (`Refusal::BufferCopyOverlap`), one buffer's ranges or two buffers' in one block; a size of 0
-//!   copies nothing. Under a device cfg its bytes land where it names, between two buffers of one
+//!   offsets and of any size, and, within one buffer, a source and a destination that share no
+//!   byte (`Refusal::BufferCopyOverlap`); a size of 0 copies nothing. Two buffers' ranges in one
+//!   block whose bytes meet copy in chunks no longer than the shift between them, the end the
+//!   shift points to first, and on the same bytes copy nothing. Under a device cfg such copies
+//!   between buffers placed over each other in a heap leave memmove's bytes, as an Apple M3 Max
+//!   does (job m3-max-81544), at a blit barrier a chunk more than a copy's one. Under a device cfg its bytes land where it names, between two buffers of one
 //!   block and within one buffer, everything around them kept, at one submission and three
 //!   barriers alone, copying no byte of the runtime's own; at offsets and sizes of no whole words
 //!   too, each byte of the range and no other, as plain Metal's copy (probe
@@ -70,10 +78,10 @@
 //!   synchronized a device copy or a Managed texture.
 
 use crate::blit::{
-    buffer_copy, buffer_to_buffer, fill_range, texture_copy, BufferCopy, BufferLayout, ImageCopy,
-    Lies, Side, Slabs, Span, TexturePlace,
+    buffer_copy, buffer_to_buffer, fill_range, texture_copy, BufferChunks, BufferCopy,
+    BufferLayout, ImageCopy, Lies, Side, Slabs, Span, TexturePlace,
 };
-use crate::error::{Error, Gap, Refusal};
+use crate::error::{Error, Gap, Refusal, TextureBytesCause};
 use crate::texture::{CopyUnit, Placed, Rows};
 use crate::{PixelFormat, TextureDescriptor, TextureType};
 use ash::vk::{self, Handle};
@@ -480,7 +488,8 @@ fn in_heap(d: &TextureDescriptor, base: u64, len: u64) -> Side<'_> {
 }
 
 #[test]
-fn textures_whose_memory_meets_where_one_is_laid_out_by_the_device_copy_in_no_order() {
+fn textures_whose_memory_meets_where_one_is_laid_out_by_the_device_are_refused_or_copy_in_no_order()
+{
     let d = descriptor(TextureType::Type2D, PixelFormat::RGBA8Unorm, [16, 4, 1]);
     let slabs = |from: &Side<'_>, to: &Side<'_>| {
         let size = [16, 4, 1];
@@ -493,10 +502,36 @@ fn textures_whose_memory_meets_where_one_is_laid_out_by_the_device_copy_in_no_or
         reversed: false,
     });
     let (a, b) = (in_heap(&d, 0, 4096), in_heap(&d, 2048, 4096));
-    // Two heap textures whose ranges meet, either way, and a texture in place whose image's
-    // memory lies in a heap texture's: no order, which the encoder refuses.
+    // Two heap textures whose ranges meet, a whole level into a whole level, either way: Metal's
+    // `copyFromTexture:toTexture:`, which its validation takes, the source's bytes from before
+    // the copy on an Apple M3 Max (probe `overlapping_alias_copies.m`, job m3-max-81493). No
+    // order, which the encoder refuses as a gap.
     assert_eq!(slabs(&a, &b), None);
     assert_eq!(slabs(&b, &a), None);
+    // Part of a level of either, or into a place past its origin: Metal's validation stops the
+    // region method between aliases.
+    let aliasing = Refusal::AliasingCopy {
+        pixel_format: PixelFormat::RGBA8Unorm,
+    };
+    let origin = at(0, 0, [0; 3]);
+    assert_eq!(
+        refused(texture_copy(&a, origin, [8, 4, 1], &b, origin, false)),
+        aliasing
+    );
+    assert_eq!(
+        refused(texture_copy(
+            &b,
+            origin,
+            [8, 4, 1],
+            &a,
+            at(0, 0, [8, 0, 0]),
+            false
+        )),
+        aliasing
+    );
+    // A texture in place whose image's memory lies in a heap texture's, either way, a whole level
+    // too: Metal's validation stops a copy between aliases both linear and of one row stride
+    // alone.
     let laid = Side {
         bound: Some(Span {
             buffer: vk::Buffer::from_raw(1),
@@ -505,7 +540,15 @@ fn textures_whose_memory_meets_where_one_is_laid_out_by_the_device_copy_in_no_or
         }),
         ..over(&d, 1, 3072, 64)
     };
-    assert_eq!(slabs(&laid, &b), None);
+    let full = [16, 4, 1];
+    assert_eq!(
+        refused(texture_copy(&laid, origin, full, &b, origin, false)),
+        aliasing
+    );
+    assert_eq!(
+        refused(texture_copy(&b, origin, full, &laid, origin, false)),
+        aliasing
+    );
     // Ranges that touch, ranges in another buffer, and a texture whose memory no other resource
     // shares: one slab.
     assert_eq!(slabs(&a, &in_heap(&d, 4096, 4096)), whole);
@@ -1016,15 +1059,20 @@ fn a_buffer_copy_over_its_texture_s_own_bytes_copies_in_slabs_or_in_no_order() {
         copy(whole, lies(0, 1024, 0, 64, 0), true),
         Ok(None)
     ));
-    // A texture placed in a heap: a region whose bytes meet its memory copies in no order, one
-    // whose bytes do not in one slab.
+    // A texture placed in a heap: a region whose bytes meet its memory, into the texture or out
+    // of it, is refused as Metal's validation stops it between aliases (probe
+    // `overlapping_alias_copies.m`, job m3-max-81486); one whose bytes do not copies in one slab.
     let heap = in_heap(&d, 512, 256);
-    let placed = |offset| {
+    let placed = |offset, into_image| {
         let layout = lies(0, 1024, offset, 64, 0);
-        buffer_copied(buffer_copy(&heap, at(0, 0, [0; 3]), whole, layout, true)).slabs
+        buffer_copy(&heap, at(0, 0, [0; 3]), whole, layout, into_image)
     };
-    assert_eq!(placed(400), None);
-    assert_eq!(placed(256), cut(0, 16, false));
+    let aliasing = Refusal::AliasingCopy {
+        pixel_format: PixelFormat::RGBA8Unorm,
+    };
+    assert_eq!(refused(placed(400, true)), aliasing);
+    assert_eq!(refused(placed(400, false)), aliasing);
+    assert_eq!(buffer_copied(placed(256, true)).slabs, cut(0, 16, false));
 }
 
 #[test]
@@ -1158,7 +1206,8 @@ fn a_layout_metal_stops_is_refused_and_one_a_copy_command_cannot_address_is_a_ga
         )),
         alignment(PixelFormat::RGBA8Unorm, 0, 16, 66)
     );
-    // No plain copy of the image's bytes; a 32-bit float depth copies both ways.
+    // No copy command's copy of a multisample image's bytes (a blit encoder's copy of one is its
+    // own work, `crate::blit::samples`); a 32-bit float depth copies both ways.
     let mut msaa = descriptor(
         TextureType::Type2DMultisample,
         PixelFormat::RGBA8Unorm,
@@ -1175,7 +1224,8 @@ fn a_layout_metal_stops_is_refused_and_one_a_copy_command_cannot_address_is_a_ga
             false
         )),
         Gap::TextureBytes {
-            pixel_format: PixelFormat::RGBA8Unorm
+            pixel_format: PixelFormat::RGBA8Unorm,
+            cause: TextureBytesCause::Multisample,
         }
     );
     let float = descriptor(TextureType::Type2D, PixelFormat::Depth32Float, [8, 8, 1]);
@@ -1214,10 +1264,15 @@ fn a_layout_metal_stops_is_refused_and_one_a_copy_command_cannot_address_is_a_ga
 }
 
 #[test]
-fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
+fn a_copy_between_buffers_takes_ranges_inside_both_and_cuts_two_buffers_bytes_that_meet() {
     use ash::vk::Handle;
     let one = vk::Buffer::from_raw(1);
     let span = |buffer, base, len| Span { buffer, base, len };
+    let regions = |chunks: Option<BufferChunks>| {
+        (chunks.expect("a region").regions())
+            .map(|r| (r.src_offset, r.dst_offset, r.size))
+            .collect::<Vec<_>>()
+    };
     // Offsets in the device's buffer are each buffer's in its block plus its own.
     let region = buffer_to_buffer(
         span(one, 256, 64),
@@ -1225,26 +1280,25 @@ fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
         span(vk::Buffer::from_raw(2), 0, 32),
         4,
         16,
+        false,
     )
-    .expect("a copy")
-    .expect("a region");
+    .expect("a copy");
+    assert_eq!(regions(region), [(264, 4, 16)]);
+    // Two buffers of one block, side by side, and one buffer's two ranges, apart: one region.
     assert_eq!(
-        (region.src_offset, region.dst_offset, region.size),
-        (264, 4, 16)
+        regions(buffer_to_buffer(span(one, 0, 64), 0, span(one, 64, 64), 0, 64, false).unwrap()),
+        [(0, 64, 64)]
     );
-    // Two buffers of one block, side by side, and one buffer's two ranges, apart.
-    assert!(
-        buffer_to_buffer(span(one, 0, 64), 0, span(one, 64, 64), 0, 64).is_ok_and(|r| r.is_some())
-    );
-    assert!(
-        buffer_to_buffer(span(one, 0, 64), 0, span(one, 0, 64), 32, 32).is_ok_and(|r| r.is_some())
+    assert_eq!(
+        regions(buffer_to_buffer(span(one, 0, 64), 0, span(one, 0, 64), 32, 32, true).unwrap()),
+        [(0, 32, 32)]
     );
     // A size of 0 copies nothing, wherever it is.
     assert!(matches!(
-        buffer_to_buffer(span(one, 0, 64), 64, span(one, 0, 64), 0, 0),
+        buffer_to_buffer(span(one, 0, 64), 64, span(one, 0, 64), 0, 0, true),
         Ok(None)
     ));
-    let refused = |result: Result<Option<vk::BufferCopy>, Error>| match result {
+    let refused = |result: Result<Option<BufferChunks>, Error>| match result {
         Err(Error::Refused(refusal)) => refusal,
         other => panic!("{:?}", other.map(|r| r.is_some())),
     };
@@ -1255,7 +1309,8 @@ fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
                 offset,
                 span(one, 128, 256),
                 0,
-                size
+                size,
+                false
             )),
             Refusal::BufferCopyRange {
                 offset,
@@ -1271,7 +1326,8 @@ fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
             0,
             span(one, 0, 64),
             60,
-            8
+            8,
+            false
         )),
         Refusal::BufferCopyRange {
             offset: 60,
@@ -1288,23 +1344,25 @@ fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
             span(vk::Buffer::from_raw(2), 0, 64),
             to,
             size,
+            false,
         )
-        .expect("a copy")
-        .expect("a region");
+        .expect("a copy");
         assert_eq!(
-            (region.src_offset, region.dst_offset, region.size),
-            (256 + from, to, size),
+            regions(region),
+            [(256 + from, to, size)],
             "{from} {to} {size}"
         );
     }
-    // One buffer's overlapping ranges, and two buffers of one block that overlap.
+    // One buffer's overlapping ranges: refused, as Apple's page for the copy allows one buffer
+    // only where the size is less than the offsets' distance.
     assert_eq!(
         refused(buffer_to_buffer(
             span(one, 0, 64),
             0,
             span(one, 0, 64),
             16,
-            32
+            32,
+            true
         )),
         Refusal::BufferCopyOverlap {
             source_offset: 0,
@@ -1312,20 +1370,24 @@ fn a_copy_between_buffers_takes_ranges_inside_both_that_share_no_byte() {
             size: 32
         }
     );
+    // Two buffers of one block that overlap: chunks no longer than the shift, the end the shift
+    // points to first, the last chunk the rest; on the same bytes, nothing.
     assert_eq!(
-        refused(buffer_to_buffer(
-            span(one, 32, 64),
-            0,
-            span(one, 0, 64),
-            0,
-            64
-        )),
-        Refusal::BufferCopyOverlap {
-            source_offset: 0,
-            destination_offset: 0,
-            size: 64
-        }
+        regions(buffer_to_buffer(span(one, 32, 64), 0, span(one, 0, 64), 0, 64, false).unwrap()),
+        [(32, 0, 32), (64, 32, 32)]
     );
+    assert_eq!(
+        regions(buffer_to_buffer(span(one, 0, 64), 0, span(one, 0, 64), 16, 40, false).unwrap()),
+        [(32, 48, 8), (16, 32, 16), (0, 16, 16)]
+    );
+    assert_eq!(
+        regions(buffer_to_buffer(span(one, 0, 64), 5, span(one, 3, 64), 0, 9, false).unwrap()),
+        [(5, 3, 2), (7, 5, 2), (9, 7, 2), (11, 9, 2), (13, 11, 1)]
+    );
+    assert!(matches!(
+        buffer_to_buffer(span(one, 0, 64), 8, span(one, 4, 64), 4, 32, false),
+        Ok(None)
+    ));
 }
 
 #[test]
@@ -2450,14 +2512,21 @@ pub(crate) mod on_device {
         });
     }
 
-    /// An exported surface's buffer and its own plane in place are one memory's bytes
-    /// (`Surface::buffer`): a copy between the buffer's region a row on from the plane's rows and
-    /// the plane, into the plane and out of it, copies a row at a time, as one between a buffer
-    /// and a texture in place over it does. Each leaves every byte of the surface the source's
-    /// from before the copy, every other byte kept, at one submission and no byte copied of the
-    /// runtime's own, each row after the first costing one blit barrier more than a copy's two
-    /// (the surface's hand-overs in the submission are barriers of their own). A device that
-    /// exports no opaque handle, or lays the surface in a copy, prints so.
+    /// An exported surface's buffer and its own plane are one memory's bytes (`Surface::buffer`):
+    /// a copy between the buffer's region a row on from the plane's rows and the plane, into the
+    /// plane and out of it, leaves every byte of the surface the source's from before the copy,
+    /// every other byte kept, the answer an Apple M3 Max gives between an IOSurface's no-copy
+    /// buffer and its own plane's texture, a row on each way and 8 texels along, into the plane
+    /// and out of it, its validation layer passing each (probe `overlapping_alias_copies.m` in the
+    /// conformance crate, job m3-max-81486). In place, the copy goes a row at a time, as one
+    /// between a buffer and a texture in place over it does, at one submission and no byte copied
+    /// of the runtime's own, each row after the first costing one blit barrier more than a copy's
+    /// two (the surface's hand-overs in the submission are barriers of their own). In the copy
+    /// form, which a pitch multiple of 4096 asks of every device, the plane is a texture over the
+    /// buffer in an image of its own, and the copies the runtime counts carry the bytes between
+    /// the two (`Metrics::over_copies`, whatever cause the device's layout gives them). A device
+    /// that exports no opaque handle, or lays the surface in another form than the one asked,
+    /// prints so.
     #[test]
     fn every_device_copies_between_a_surface_s_buffer_and_its_own_plane_from_the_source_before_the_copy(
     ) {
@@ -2481,100 +2550,130 @@ pub(crate) mod on_device {
                 index: None,
                 rows_below: 0,
             }];
-            let spec = SurfaceSpec {
-                handle: OPAQUE,
-                pitch_multiple: 4,
-                start_multiple: 1,
-                planes: &planes,
-            };
-            let (surface, export) = (device.new_exported_surface(&spec))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            (surface.wait_until_ready()).unwrap_or_else(|error| panic!("{name}: ready: {error}"));
-            if export.form != SurfaceForm::InPlace {
-                println!("blit_surface_buffer: {name}: {:?}: not run", export.form);
-                return;
-            }
-            let buffer = (surface.buffer()).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let plane = &surface.planes()[0];
-            let (offset, pitch) = (export.planes[0].offset, export.planes[0].row_pitch);
-            let len = buffer.length();
-            let block = (device.take_block(MemoryClass::Shared, len))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let staged = (device.new_buffer(block.id, 0, len, None))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let queue = device.new_command_queue(4).expect("a queue");
-            let counters = device.counters();
-            let blit =
-                |what: &str, record: &dyn Fn(&mut BlitCommandEncoder) -> Result<(), Error>| {
-                    let command_buffer = queue.command_buffer().expect("a command buffer");
-                    let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
-                    record(&mut encoder).unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
-                    encoder.end_encoding();
-                    run(name, &command_buffer);
+            for (in_place, pitch_multiple) in [(true, 4), (false, 4096)] {
+                let spec = SurfaceSpec {
+                    handle: OPAQUE,
+                    pitch_multiple,
+                    start_multiple: 1,
+                    planes: &planes,
                 };
-            let rows = HEIGHT - 1;
-            let layout = BufferLayout {
-                offset: offset + pitch,
-                bytes_per_row: pitch,
-                bytes_per_image: 0,
-            };
-            let size = [WIDTH, rows, 1];
-            let at = TexturePlace::default();
-            let cases = [
-                ("into the plane from a row on", true),
-                ("out of the plane to a row on", false),
-            ];
-            for (seed, (case, into)) in (40..).zip(cases) {
-                let before = pattern(len as usize, seed);
-                write(&staged, &before);
-                blit("the surface's bytes in", &|e| {
-                    e.copy_from_buffer_to_buffer(&staged, 0, &buffer, 0, len)
-                });
-                settled(&device);
-                let metrics = counters.metrics();
-                blit(case, &|e| match into {
-                    true => e.copy_from_buffer(&buffer, layout, size, plane, at),
-                    false => e.copy_from_texture_to_buffer(plane, at, size, &buffer, layout),
-                });
-                let after = counters.metrics();
-                blit("the surface's bytes out", &|e| {
-                    e.copy_from_buffer_to_buffer(&buffer, 0, &staged, 0, len)
-                });
-                let lines = (0..u64::from(rows)).map(|row| {
-                    let (region, image) = (offset + (row + 1) * pitch, offset + row * pitch);
-                    match into {
-                        true => (region as usize, image as usize),
-                        false => (image as usize, region as usize),
+                let (surface, export) = (device.new_exported_surface(&spec))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                (surface.wait_until_ready())
+                    .unwrap_or_else(|error| panic!("{name}: ready: {error}"));
+                let form = export.form;
+                if (form == SurfaceForm::InPlace) != in_place {
+                    println!(
+                        "blit_surface_buffer: {name}: a pitch multiple of {pitch_multiple}: \
+                         {form:?}: not run"
+                    );
+                    continue;
+                }
+                let buffer = (surface.buffer()).unwrap_or_else(|error| panic!("{name}: {error}"));
+                let plane = &surface.planes()[0];
+                let (offset, pitch) = (export.planes[0].offset, export.planes[0].row_pitch);
+                let len = buffer.length();
+                let block = (device.take_block(MemoryClass::Shared, len))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let staged = (device.new_buffer(block.id, 0, len, None))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let queue = device.new_command_queue(4).expect("a queue");
+                let counters = device.counters();
+                let blit =
+                    |what: &str, record: &dyn Fn(&mut BlitCommandEncoder) -> Result<(), Error>| {
+                        let command_buffer = queue.command_buffer().expect("a command buffer");
+                        let mut encoder =
+                            command_buffer.blit_command_encoder().expect("an encoder");
+                        record(&mut encoder)
+                            .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                        encoder.end_encoding();
+                        run(name, &command_buffer);
+                    };
+                let rows = HEIGHT - 1;
+                let layout = BufferLayout {
+                    offset: offset + pitch,
+                    bytes_per_row: pitch,
+                    bytes_per_image: 0,
+                };
+                let size = [WIDTH, rows, 1];
+                let at = TexturePlace::default();
+                let cases = [
+                    ("into the plane from a row on", true),
+                    ("out of the plane to a row on", false),
+                ];
+                let mut carried = Vec::new();
+                for (seed, (case, into)) in (40..).zip(cases) {
+                    let before = pattern(len as usize, seed);
+                    write(&staged, &before);
+                    blit("the surface's bytes in", &|e| {
+                        e.copy_from_buffer_to_buffer(&staged, 0, &buffer, 0, len)
+                    });
+                    settled(&device);
+                    let metrics = counters.metrics();
+                    blit(case, &|e| match into {
+                        true => e.copy_from_buffer(&buffer, layout, size, plane, at),
+                        false => e.copy_from_texture_to_buffer(plane, at, size, &buffer, layout),
+                    });
+                    let after = counters.metrics();
+                    blit("the surface's bytes out", &|e| {
+                        e.copy_from_buffer_to_buffer(&buffer, 0, &staged, 0, len)
+                    });
+                    let lines = (0..u64::from(rows)).map(|row| {
+                        let (region, image) = (offset + (row + 1) * pitch, offset + row * pitch);
+                        match into {
+                            true => (region as usize, image as usize),
+                            false => (image as usize, region as usize),
+                        }
+                    });
+                    let want = moved(before.clone(), &before, lines, 4 * WIDTH as usize);
+                    assert_eq!(
+                        read(&staged),
+                        want,
+                        "{name}: {form:?}: {case}: the surface's bytes"
+                    );
+                    let refusals =
+                        after.overlapping_copies_refused - metrics.overlapping_copies_refused;
+                    let submissions = after.submissions - metrics.submissions;
+                    let over = after.over_copies - metrics.over_copies;
+                    match in_place {
+                        true => assert_eq!(
+                            (
+                                submissions,
+                                after.blit_barriers - metrics.blit_barriers,
+                                after.bytes_copied - metrics.bytes_copied,
+                                refusals,
+                            ),
+                            (1, 1 + u64::from(rows), 0, 0),
+                            "{name}: {case}: submissions, blit barriers, bytes copied, refusals"
+                        ),
+                        false => assert!(
+                            refusals == 0 && over > 0,
+                            "{name}: {form:?}: {case}: {submissions} submissions, {refusals} \
+                             refusals, {over} copies of the surface's texture"
+                        ),
                     }
-                });
-                let want = moved(before.clone(), &before, lines, 4 * WIDTH as usize);
-                assert_eq!(read(&staged), want, "{name}: {case}: the surface's bytes");
-                assert_eq!(
-                    (
-                        after.submissions - metrics.submissions,
-                        after.blit_barriers - metrics.blit_barriers,
-                        after.bytes_copied - metrics.bytes_copied,
-                        after.overlapping_copies_refused - metrics.overlapping_copies_refused,
-                    ),
-                    (1, 1 + u64::from(rows), 0, 0),
-                    "{name}: {case}: submissions, blit barriers, bytes copied, refusals"
+                    carried.push((submissions, over));
+                }
+                println!(
+                    "blit_surface_buffer: {name}: {OPAQUE:?}, {form:?}, the plane at {offset}, \
+                     rows {pitch} apart: into it and out of it from a row on, (submissions, \
+                     copies of the surface's texture) {carried:?}"
                 );
+                drop((staged, buffer, surface));
+                (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
             }
-            println!(
-                "blit_surface_buffer: {name}: {OPAQUE:?}, the plane at {offset}, rows {pitch} \
-                 apart: into it and out of it from a row on, a row at a time"
-            );
-            drop((staged, buffer, surface));
-            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });
     }
 
-    /// Textures placed in one heap, on every device: a copy between two whose ranges meet, and
-    /// between a heap buffer and a texture whose ranges meet, either way, is
-    /// `Gap::OverlappingCopy`, counted, and records nothing, the device laying the texels out as
-    /// it chooses. Copies between a texture and another, and a heap buffer, whose ranges do not
-    /// meet run: bytes from a Shared buffer through both textures and the heap buffer come back
-    /// as they went in, at one submission.
+    /// Textures placed in one heap, on every device: a copy of a whole level into a whole level
+    /// between two whose ranges meet is `Gap::OverlappingCopy`, counted, and records nothing, the
+    /// device laying the texels out as it chooses. A copy of part of a level between them, and
+    /// one between a heap buffer and a texture whose ranges meet, either way, is
+    /// `Refusal::AliasingCopy`, as Metal's validation stops each (probe
+    /// `overlapping_alias_copies.m`, jobs m3-max-81486 and m3-max-81493), and records nothing.
+    /// Copies between a texture and another, and a heap buffer, whose ranges do not meet run:
+    /// bytes from a Shared buffer through both textures and the heap buffer come back as they
+    /// went in, at one submission.
     #[test]
     fn every_device_refuses_a_copy_between_heap_resources_whose_memory_meets() {
         const SIDE: u32 = 16;
@@ -2629,15 +2728,25 @@ pub(crate) mod on_device {
                 bytes_per_image: 0,
             };
 
-            // Ranges that meet: each copy refused, counted, and nothing recorded.
+            // Ranges that meet: each copy refused and nothing recorded; the whole level, a gap,
+            // counted.
             settled(&device);
             let metrics = counters.metrics();
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            let whole_level = encoder.copy_from_texture(&first, at, size, &alias, at);
+            assert!(
+                matches!(
+                    whole_level,
+                    Err(Error::Unsupported(Gap::OverlappingCopy { .. }))
+                ),
+                "{name}: a whole level onto its alias: {whole_level:?}"
+            );
+            let half = [SIDE / 2, SIDE, 1];
             let refusals = [
                 (
-                    "texture onto its alias",
-                    encoder.copy_from_texture(&first, at, size, &alias, at),
+                    "part of a level onto its alias",
+                    encoder.copy_from_texture(&first, at, half, &alias, at),
                 ),
                 (
                     "texture into a buffer over its bytes",
@@ -2652,7 +2761,9 @@ pub(crate) mod on_device {
                 assert!(
                     matches!(
                         refused,
-                        Err(Error::Unsupported(Gap::OverlappingCopy { .. }))
+                        Err(Error::Refused(Refusal::AliasingCopy {
+                            pixel_format: PixelFormat::RGBA8Unorm
+                        }))
                     ),
                     "{name}: {case}: {refused:?}"
                 );
@@ -2666,8 +2777,8 @@ pub(crate) mod on_device {
                     after_refusals.barriers - metrics.barriers,
                     after_refusals.overlapping_copies_refused - metrics.overlapping_copies_refused,
                 ),
-                (0, 0, 3),
-                "{name}: the refused copies record nothing and are counted"
+                (0, 0, 1),
+                "{name}: the refused copies record nothing, and the gap is counted"
             );
 
             // Ranges apart: bytes through both textures and the heap buffer, as they went in.
@@ -3100,6 +3211,99 @@ pub(crate) mod on_device {
                 read(&destination)[0..32],
                 "{name}: into a Managed buffer (device copy: {copied})"
             );
+        });
+    }
+
+    /// Two buffers placed over each other in a heap alias, and a copy between their ranges whose
+    /// bytes meet leaves the source's bytes from before the copy, as memmove does: the answer an
+    /// Apple M3 Max gives between two buffers at offset 0 of a placement heap, 64 KiB with the
+    /// destination 4 or 4096 bytes past the source and the source past the destination (probe
+    /// `overlapping_alias_copies.m` in the conformance crate, job m3-max-81544), where Metal's
+    /// validation names a copy between buffers among the defined copies between aliases. Each
+    /// shift takes chunks no longer than itself, one copy command a chunk, an execution barrier
+    /// between two: a blit barrier a chunk more than a copy's one. Two ranges on the same bytes
+    /// copy nothing. One buffer's ranges whose bytes meet stay refused
+    /// (`Refusal::BufferCopyOverlap`), and record nothing.
+    #[test]
+    fn every_device_copies_between_buffers_whose_bytes_meet_as_memmove() {
+        const LEN: u64 = 4096;
+        each_device("blit_buffer_aliases", |name, _, device| {
+            let block = (device.take_block(MemoryClass::Shared, LEN))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let heap = HeapRange {
+                block: block.id,
+                offset: 0,
+                len: LEN,
+            };
+            let placed = |offset, len| {
+                (device.new_heap_buffer(heap, offset, len))
+                    .unwrap_or_else(|error| panic!("{name}: at {offset}: {error}"))
+            };
+            let (whole, first, second, shifted) = (
+                placed(0, LEN),
+                placed(0, 2048),
+                placed(0, 2048),
+                placed(256, 1024),
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counters = device.counters();
+            // (case, source, its offset, destination, its offset, size, chunks)
+            let cases: [(&str, &Buffer, u64, &Buffer, u64, u64, u64); 5] = [
+                ("4 bytes on", &first, 0, &second, 4, 1024, 256),
+                ("4 bytes back", &first, 4, &second, 0, 1024, 256),
+                ("256 bytes on", &first, 0, &shifted, 0, 1024, 4),
+                ("256 bytes back", &shifted, 0, &first, 0, 1000, 4),
+                ("the same bytes", &first, 100, &second, 100, 512, 0),
+            ];
+            for (seed, (case, source, from, destination, to, size, chunks)) in (60..).zip(cases) {
+                let before = pattern(LEN as usize, seed);
+                write(&whole, &before);
+                settled(&device);
+                let metrics = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+                (encoder.copy_from_buffer_to_buffer(source, from, destination, to, size))
+                    .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let after = counters.metrics();
+                let (at, into) = (source.offset() + from, destination.offset() + to);
+                let mut want = before.clone();
+                want.copy_within(at as usize..(at + size) as usize, into as usize);
+                assert_eq!(read(&whole), want, "{name}: {case}: the heap's bytes");
+                let barriers = match chunks {
+                    0 => 0,
+                    chunks => 1 + chunks,
+                };
+                assert_eq!(
+                    (
+                        after.blit_barriers - metrics.blit_barriers,
+                        after.bytes_copied - metrics.bytes_copied,
+                    ),
+                    (barriers, 0),
+                    "{name}: {case}: blit barriers, bytes copied"
+                );
+            }
+            // One buffer's ranges whose bytes meet: refused, nothing recorded.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            let refused = encoder.copy_from_buffer_to_buffer(&first, 0, &first, 4, 64);
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::Refused(Refusal::BufferCopyOverlap {
+                        source_offset: 0,
+                        destination_offset: 4,
+                        size: 64
+                    }))
+                ),
+                "{name}: one buffer's ranges: {refused:?}"
+            );
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            println!("blit_buffer_aliases: {name}: memmove's bytes in chunks of each shift");
+            drop((whole, first, second, shifted));
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });
     }
 

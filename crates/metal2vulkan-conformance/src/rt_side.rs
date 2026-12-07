@@ -20,8 +20,9 @@
 //! block-compressed format ([`metal2vulkan_runtime::Texture::precision_note`]) and a sampler state that
 //! reads an opaque-black border ([`metal2vulkan_runtime::SamplerState::precision_note`]). This side
 //! announces the notes of each state its case dispatched or drew with, of each texture and
-//! sampler state it made, and of each upload into a 32-bit float depth (`upload_note`), by the
-//! codes the suite's allowances name (`metal2vulkan-degrade-<kind>`).
+//! sampler state it made, and of each upload into a 32-bit float depth or a multisample texture's
+//! 16-bit depth (`upload_note`), by the codes the suite's allowances name
+//! (`metal2vulkan-degrade-<kind>`).
 
 use crate::case::{
     Answer, ArgumentSlot, Bindings, Failure, Handle, SamplerSpec, ShaderSource, Side,
@@ -35,7 +36,7 @@ use crate::empty_command_buffers::{
 use crate::event_orders::Status;
 use crate::transcript::{Negative, Value};
 use ash::vk;
-use metal2vulkan::device::{ApiVersion, DeviceDescription};
+use metal2vulkan::device::{ApiVersion, DeviceDescription, VkFeature};
 use metal2vulkan::metal::PixelFormat;
 use metal2vulkan_runtime as rt;
 use std::cell::RefCell;
@@ -50,6 +51,8 @@ mod fences;
 pub(crate) mod fields;
 mod functions;
 mod heap_sizes;
+mod managed_naming;
+mod mesh;
 mod render;
 mod state_facts;
 mod states;
@@ -111,7 +114,7 @@ impl RtDevice {
         candidates.sort_by_key(|(rank, _)| *rank);
         let mut refused = Vec::new();
         for (_, physical) in candidates {
-            let venue = venue(&instance, &physical);
+            let named = venue(&instance, &physical, true);
             // SAFETY: the physical device is the instance's, which the runtime made at its
             // floor's version.
             let offered = unsafe {
@@ -121,9 +124,12 @@ impl RtDevice {
                     ApiVersion::from_packed(rt::floor::VERSION),
                 )
             }
-            .map_err(|error| format!("{}: {error}", venue.device))?;
+            .map_err(|error| format!("{}: {error}", named.device))?;
             match rt::Device::new(&physical, rt::DeviceOptions::default()) {
                 Ok(device) => {
+                    let looped = (device.translator().profile().enabled().features)
+                        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let venue = venue(&instance, &physical, looped);
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -136,7 +142,7 @@ impl RtDevice {
                         offered,
                     });
                 }
-                Err(why) => refused.push(format!("{}: {why}", venue.device)),
+                Err(why) => refused.push(format!("{}: {why}", named.device)),
             }
         }
         Err(format!(
@@ -206,11 +212,14 @@ impl RtDevice {
     }
 
     /// The next texture index ([`RtDevice::next_index`]) for a texture of `pf` and `usage` where a
-    /// shader reaches it (shader read or write, no bit, which the runtime takes as every usage, or
-    /// a colour render target, which a fragment function reads through its attachment), and
-    /// `None` where none does, as the runtime's texture makers take an index.
+    /// shader reaches it (shader read or write, the private bit `BlockWritesOnly`, which the
+    /// runtime takes as a write, no bit, which it takes as every usage, or a colour render target,
+    /// which a fragment function reads through its attachment), and `None` where none does, as the
+    /// runtime's texture makers take an index.
     fn texture_index(&self, pf: rt::PixelFormat, usage: rt::TextureUsage) -> Option<u32> {
-        let reached = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
+        let reached = rt::TextureUsage::SHADER_READ
+            | rt::TextureUsage::SHADER_WRITE
+            | rt::TextureUsage::BLOCK_WRITES_ONLY;
         let color_target = usage.contains(rt::TextureUsage::RENDER_TARGET)
             && !metal2vulkan::metal::format::is_depth_stencil(pf);
         (usage.is_empty() || usage.intersects(reached) || color_target)
@@ -276,10 +285,24 @@ impl Indices {
     }
 }
 
-/// The venue of `physical`, a device of `instance`: its name, the runtime and the driver, and the
-/// API version as Vulkan reports them, and the host's vector instruction set for a CPU
+/// The runtime's form on a device, as a venue's description names it before the driver: on a
+/// device whose creation did not enable the attachment feedback loop (the translator profile's
+/// enabled features lack it), the runtime reads attachments through copies and renders every pass
+/// through render pass objects, and a case whose translation needs the loop lacks the feature
+/// there, so the venue says so. A ledger row of an answer only the loop gives names
+/// `metal2vulkan-runtime on <driver>`, which covers the device with the loop and not without it.
+pub(crate) fn runtime_form(looped: bool) -> &'static str {
+    match looped {
+        true => "metal2vulkan-runtime",
+        false => "metal2vulkan-runtime without the attachment feedback loop",
+    }
+}
+
+/// The venue of `physical`, a device of `instance`: its name, the runtime's form
+/// ([`runtime_form`], `looped`: the device takes the attachment feedback loop) and the driver,
+/// and the API version as Vulkan reports them, and the host's vector instruction set for a CPU
 /// implementation.
-fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
+fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice, looped: bool) -> Venue {
     let (_, raw) = instance.raw();
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
@@ -297,7 +320,8 @@ fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
     Venue {
         device: text(&properties.device_name),
         driver: format!(
-            "metal2vulkan-runtime on {} {}",
+            "{} on {} {}",
+            runtime_form(looped),
             text(&driver.driver_name),
             text(&driver.driver_info)
         ),
@@ -357,6 +381,9 @@ pub struct RtSide<'a> {
     /// Each buffer, with the block it lies in, which it alone takes.
     buffers: Vec<(rt::Buffer, rt::Block)>,
     textures: Vec<rt::Texture>,
+    /// The textures of [`textures`](Self::textures) that are shareable: each the shared creator
+    /// made ([`Side::shared_texture`]), and each a handle opened ([`Side::shared_texture_handle`]).
+    shareable: BTreeSet<u32>,
     command_buffers: Vec<rt::CommandBuffer>,
     samplers: Vec<rt::SamplerState>,
     render_pipelines: Vec<rt::RenderPipelineState>,
@@ -393,6 +420,7 @@ impl<'a> RtSide<'a> {
             pipelines: Vec::new(),
             buffers: Vec::new(),
             textures: Vec::new(),
+            shareable: BTreeSet::new(),
             command_buffers: Vec::new(),
             samplers: Vec::new(),
             render_pipelines: Vec::new(),
@@ -519,9 +547,14 @@ impl<'a> RtSide<'a> {
 
 /// The static note of an upload into `texture` of `option`, where it reaches a 32-bit float depth:
 /// `Depth32Float`'s, or `Depth32Float_Stencil8`'s under its depth option
-/// ([`rt::Texture::FLOAT_DEPTH_UPLOAD_NOTE`]).
+/// ([`rt::Texture::FLOAT_DEPTH_UPLOAD_NOTE`]); or the 16-bit depth of a multisample texture, which
+/// the runtime's own draw writes ([`rt::Texture::SAMPLE_DEPTH_COPY_NOTE`]).
 fn upload_note(texture: &rt::Texture, option: rt::BlitOption) -> Option<rt::PrecisionNote> {
-    let pixel_format = texture.descriptor().pixel_format;
+    let d = texture.descriptor();
+    let pixel_format = d.pixel_format;
+    if pixel_format == PixelFormat::Depth16Unorm && d.sample_count > 1 {
+        return Some(rt::Texture::SAMPLE_DEPTH_COPY_NOTE);
+    }
     let depth = pixel_format == PixelFormat::Depth32Float
         || (pixel_format == PixelFormat::Depth32FloatStencil8
             && option == rt::BlitOption::DepthFromDepthStencil);
@@ -1118,11 +1151,11 @@ impl Side for RtSide<'_> {
         Ok(self.keep_texture(view))
     }
 
-    /// The view's shape and swizzle, read of its descriptor; its parent's facts are the
-    /// consumer's own
+    /// The view's shape and swizzle, read of its descriptor; its parent's facts and `shareable` are
+    /// the consumer's own
     /// ([`ConsumerObject::TextureViewParents`](crate::known_gaps::ConsumerObject::TextureViewParents)):
-    /// the runtime's view keeps the texture whose image it reads and no getter, and makes no
-    /// shareable texture.
+    /// the runtime's view keeps the texture whose image it reads and no getter, and the consumer
+    /// keeps what it shared.
     fn texture_view_facts(
         &mut self,
         texture: Handle,
@@ -1143,6 +1176,66 @@ impl Side for RtSide<'_> {
             mipmap_level_count: u64::from(d.mipmap_level_count),
             array_length: u64::from(d.array_length),
         })
+    }
+
+    /// `newSharedTextureWithDescriptor:` as the runtime's consumer answers it on the runtime's one
+    /// device, which every guest process shares: the texture `newTextureWithDescriptor:` makes,
+    /// kept as shareable. Metal answers nil outside `Private` storage and for a format it makes no
+    /// texture of from a descriptor alone
+    /// ([`WITHOUT_TEXTURES`](crate::texture_query::WITHOUT_TEXTURES)), measured on an Apple M3 Max
+    /// (`shared-creator-padded-format-storage`, `shared-creator-extended-range-samples`), and so
+    /// does this.
+    fn shared_texture(&mut self, query: &crate::texture_query::HeapTextureQuery) -> Answer<Handle> {
+        let unshared = query.storage != crate::texture_query::Storage::Private;
+        if unshared || crate::texture_query::WITHOUT_TEXTURES.contains(&query.format) {
+            return Err(Failure::named(
+                "Nil",
+                format!(
+                    "newSharedTextureWithDescriptor: answers nil for {}",
+                    query.site()
+                ),
+            ));
+        }
+        let descriptor = queried(query);
+        let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
+        let texture = (self.on.device.new_texture(&descriptor, index))
+            .map_err(|error| Failure::of_rt(&error))?;
+        let shared = self.keep_texture(texture);
+        self.shareable.insert(shared.0);
+        Ok(shared)
+    }
+
+    /// `newSharedTextureHandle` and `newSharedTextureWithHandle:` as the runtime's consumer
+    /// answers them on the runtime's one device: the handle is the consumer's own, of that device,
+    /// and the texture it opens is a clone of the same `Texture`, shareable as its texture is. A
+    /// texture that is not shareable answers nil, as the cases model Metal (they never ask one).
+    fn shared_texture_handle(
+        &mut self,
+        texture: Handle,
+    ) -> Answer<crate::texture_views::SharedHandleFacts> {
+        if !self.shareable.contains(&texture.0) {
+            return Err(Failure::named(
+                "Nil",
+                format!(
+                    "newSharedTextureHandle of texture {}, which is not shareable",
+                    texture.0
+                ),
+            ));
+        }
+        let opened = self.held_texture(texture)?.clone();
+        let d = opened.descriptor();
+        let facts = crate::texture_views::SharedHandleFacts {
+            own_device: true,
+            opens: true,
+            opened_shareable: true,
+            opened_width: d.width.into(),
+            opened_height: d.height.into(),
+            opened_levels: d.mipmap_level_count.into(),
+        };
+        // Kept as the Metal side keeps the texture it opened.
+        let held = keep(&mut self.textures, opened);
+        self.shareable.insert(held.0);
+        Ok(facts)
     }
 
     fn dispatch(
@@ -1662,6 +1755,61 @@ impl Side for RtSide<'_> {
         self.mesh_target(width, height)
     }
 
+    fn mesh_pipeline(
+        &mut self,
+        library: Handle,
+        functions: &crate::case::MeshFunctions<'_>,
+    ) -> Answer<Handle> {
+        self.mesh_state(library, functions, false)
+    }
+
+    fn mesh_pipeline_for_commands(
+        &mut self,
+        library: Handle,
+        functions: &crate::case::MeshFunctions<'_>,
+    ) -> Answer<Handle> {
+        self.mesh_state(library, functions, true)
+    }
+
+    fn mesh_pass(
+        &mut self,
+        targets: &[Handle],
+        steps: &[crate::case::MeshStep],
+    ) -> Answer<crate::case::PassOutcome> {
+        self.run_mesh_pass(targets, steps)
+    }
+
+    fn mesh_pipeline_limits(
+        &mut self,
+        library: Handle,
+        spec: &crate::pipeline_limits::MeshLimitsSpec<'_>,
+    ) -> Answer<crate::pipeline_limits::Creation<crate::pipeline_limits::MeshStateLimits>> {
+        self.mesh_limits(library, spec)
+    }
+
+    fn mesh_descriptor_facts(
+        &mut self,
+        library: Handle,
+        spec: &crate::mesh_descriptors::DescriptorSpec<'_>,
+    ) -> Answer<crate::mesh_descriptors::MeshDescriptorFacts> {
+        self.mesh_descriptor(library, spec)
+    }
+
+    /// The consumer's own: a mesh pipeline's bindings are its reflection's
+    /// (`reflection_is_the_consumers`).
+    fn mesh_pipeline_bindings(
+        &mut self,
+        _library: Handle,
+        _spec: &crate::case::MeshReflectionSpec<'_>,
+        _options: u64,
+    ) -> Answer<crate::function_bindings::StageReflection> {
+        Err(reflection_is_the_consumers())
+    }
+
+    fn mesh_command_buffer(&mut self, commands: &[crate::case::MeshCommand]) -> Answer<Handle> {
+        self.mesh_commands(commands)
+    }
+
     fn visible_function_table(
         &mut self,
         caller: Handle,
@@ -1780,23 +1928,37 @@ impl Side for RtSide<'_> {
     /// A texture over the buffer itself, the buffer's `newTextureWithDescriptor:offset:bytesPerRow:`
     /// of one 2D level at its first plane's offset and pitch, readable and writable by shaders, as
     /// the old side makes it. A texture over a surface's plane the buffer stands for is one of
-    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads, and
-    /// the runtime has no texture of one; another format over a surface's plane is
-    /// [`Side::surface_texture`]'s.
+    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads: the
+    /// runtime's `Buffer::new_ycbcr_texture` over both planes, by the range and matrix the case
+    /// states beside the surface, and unavailable where it states none; another format over a
+    /// surface's plane is [`Side::surface_texture`]'s.
     fn plane_texture(
         &mut self,
         buffer: Handle,
         over: &crate::case::PlaneTexture,
     ) -> Answer<Handle> {
-        if over.ostype.is_some() {
-            return Err(Failure::unavailable(
-                "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
-            ));
-        }
         let format = rt::PixelFormat::try_from(over.format).map_err(|problem| {
             Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
         })?;
         let [width, height] = over.size;
+        if over.ostype.is_some() {
+            // A texture of a two-plane YCbCr format over the surface the buffer stands for, made
+            // as the runtime holds one: over both planes, converted by the range and matrix the
+            // case states beside the surface, as a consumer does.
+            let Some(conversion) = over.conversion else {
+                return Err(Failure::unavailable(
+                    "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
+                ));
+            };
+            let mut descriptor =
+                rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
+            descriptor.usage = rt::TextureUsage::SHADER_READ;
+            let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
+            let texture = (self.held(buffer)?)
+                .new_ycbcr_texture(&descriptor, index, over.planes, conversion)
+                .map_err(|error| self.on.failure(&error))?;
+            return Ok(self.keep_texture(texture));
+        }
         let mut descriptor =
             rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
         descriptor.usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
@@ -1807,6 +1969,14 @@ impl Side for RtSide<'_> {
             .new_texture(&descriptor, index, offset, bytes_per_row))
         .map_err(|error| self.on.failure(&error))?;
         Ok(keep(&mut self.textures, texture))
+    }
+
+    fn managed_naming(
+        &mut self,
+        way: crate::managed_naming::Way,
+        libraries: crate::managed_naming::Libraries,
+    ) -> Answer<Vec<u8>> {
+        self.managed_naming_run(way, libraries)
     }
 
     fn empty_command_buffers(&mut self) -> Answer<EmptyCommandBuffers> {
@@ -1907,7 +2077,7 @@ mod answered {
     };
 
     /// Each call the side answers, with a case that reaches it.
-    const CALLS: [(&str, &str); 20] = [
+    const CALLS: [(&str, &str); 25] = [
         (
             "heap_buffer_size_and_align",
             crate::cases::device_queries::HEAP_BUFFERS,
@@ -1964,6 +2134,11 @@ mod answered {
             "newBufferWithBytesNoCopy",
             "host-page-writes-kernel-store-writable",
         ),
+        ("mesh_pipeline", "mesh-grid-draws"),
+        ("mesh_pass", "mesh-grid-draws"),
+        ("mesh_pipeline_limits", "mesh-limits-plain"),
+        ("mesh_descriptor_facts", "mesh-descriptor-defaults"),
+        ("mesh_pipeline_for_commands", "mesh-commands-own-state"),
     ];
 
     /// The calls `value` records as unavailable, wherever in it they sit.

@@ -6,11 +6,26 @@
 //!   a pass's target that its setter records clear to red: a blit copies the target to a buffer,
 //!   which the stream checks green, and nothing is skipped.
 //! - A draw of points after it plays, nothing skipped.
+//! - A draw from an indirect buffer plays as the runtime's, indexed (of 16-bit and of 32-bit
+//!   indices) or not, nothing skipped: it reads its arguments at their offset, and its indices from
+//!   the index buffer's offset and the arguments' first index, so it draws from the vertex they
+//!   name, and the target reads green.
+//! - A copy of whole surfaces between textures (`copyFromTexture:...sliceCount:levelCount:`) plays
+//!   as the runtime's region copies, each slice and level the source level's whole extent: the
+//!   copied surfaces read back as the bytes each source surface was written.
 //! - A render encoder's residency declarations play through the runtime: after each of its eight
 //!   `useResource`, `useResources`, `useHeap` and `useHeaps` forms, with stages and without, of
 //!   buffers, a texture and a heap, with read, read and sample, and read and write usage, a draw
 //!   plays, nothing refused or skipped. A skipped texture they name is a skipped call, alone or in
 //!   a list, and binds nothing: the draw after them plays.
+//! - A texture over a surface's planes that reads across them, whose make the recording's run
+//!   refused (its result 0), makes nothing and skips nothing: the draw after it plays.
+//! - A pipeline state the recording's run refused (its result 0) that the runtime makes is
+//!   dropped and counted by its selector: the draw after it plays.
+//! - An indirect command buffer the recording's run refused (its result 0) makes nothing and is
+//!   counted, and a nil in a residency list uses nothing: the draw after them plays.
+//! - A texture buffer the device makes is a skipped texture, counted by its cause: the draw
+//!   after it plays.
 //! - `setLineWidth:` plays: at width 1 a draw of lines after it plays; at width 2 a draw of
 //!   triangles plays and one of lines is the runtime's gap, skipped and counted, and the report
 //!   says the play is no verdict past it: its gap, frame and call.
@@ -23,13 +38,17 @@
 //!   a word no mode took keeps its bytes, nothing skipped; the backend's gauges read the one
 //!   occlusion pool at the frame's end and none at the device's drop. A mode at an offset the
 //!   encoder took before is the runtime's refusal, Metal's own, skipped and counted by its kind;
-//!   in an `Accumulate` pass both modes are the runtime's gap, skipped and counted, and the buffer
-//!   keeps its bytes.
+//!   an `Accumulate` pass's modes write their words as a `Reset` pass's do.
 //! - A compute encoder's residency declarations play through the runtime: after
 //!   `useResource:usage:`, `useResources:count:usage:`, `useHeap:` and `useHeaps:count:`, a
 //!   dispatch plays, nothing refused or skipped.
 //! - A compute pipeline state the runtime answers with a typed gap is skipped and counted by the
 //!   gap, and a dispatch of it is skipped, and the play goes on.
+//! - A texture make the runtime answers with a typed gap (an `Unspecialized` texture) makes a
+//!   skipped object, counted by the gap, and a draw while it is bound is skipped; a make the
+//!   recording's run refused (result 0) is counted as refused there too where the runtime answers
+//!   a gap, and is dropped and counted by its pixel format where the runtime makes it. The play
+//!   goes on.
 //! - A compute pipeline state made in OpenCL mode (`openClMode`) plays as the runtime makes one:
 //!   its kernel, in the shape Apple's OpenCL compiler writes, reads the dispatch's global offset
 //!   from the first hidden buffer, its arguments passed by value 3 past their indices, and writes
@@ -55,7 +74,9 @@
 //! - A Managed buffer of a stream recorded with two copies keeps both on any device (the player's
 //!   own second copy where the device has one): a blit's fill reaches the GPU's copy and not the
 //!   CPU's, an announcement with no write puts the CPU's bytes back into the GPU's copy at the next
-//!   commit, and a synchronize brings the GPU's bytes into the CPU's copy.
+//!   commit that names the buffer, and a synchronize brings the GPU's bytes into the CPU's copy.
+//!   An announcement is taken at the first commit whose encoders name the buffer, with the bytes
+//!   written by then: a commit of another buffer between them takes nothing of it.
 //! - A check of a two-copy stream's Managed buffer names the copy it read: its CPU copy, which a
 //!   blit's fill does not reach, or where the play reads device copies, its device copy, read
 //!   back, which holds the fill; a Shared buffer's check names none. On a device that keeps a
@@ -95,7 +116,8 @@
 //!   backend's end quiesces it and drops every handle, and the gauges read zero.
 //! - A buffer's linear texture (the SPI `newLinearTextureWithDescriptor:offset:bytesPerRow:
 //!   bytesPerImage:`) of a 2D descriptor plays as the public texture over the buffer, and one of a
-//!   2D array, whose slices Metal lays out itself, is refused.
+//!   2D array, whose slices Metal lays out itself, as the runtime's typed gap of it: an ordinary
+//!   texture in its place, counted, or nothing where the recording's run refused it.
 //! - A no-copy buffer plays by its creator. A bytes-form one is made over host pages the player
 //!   imports: a texture over it is the runtime's counted copy (one copy of its 64 bytes, on the
 //!   imported side), a blit of the texture reads the stream's bytes, and the imports end with the
@@ -125,11 +147,30 @@
 //!   Private target, read back through a blit, green at every texel, and covering nothing.
 //! - A layered pass plays as the runtime builds it, not skipped: a draw renders the layer its
 //!   vertex function selects, the clear covers the other, and a blit and a dump read both slices.
+//! - Patch draws play as the runtime's: `drawPatches:` from an indirect buffer, and
+//!   `drawIndexedPatches:` directly and from an indirect buffer, each with no patch index buffer
+//!   and with one, nothing skipped. A post-tessellation vertex function writes each patch's
+//!   control points and patch index, which match Metal's: control points read through the
+//!   control-point index buffer at its offset, patch indices through the patch index buffer, and
+//!   factors at the patch's position.
 //! - The exported-surface snippet (`snippets::video_surfaces`) plays for each fd handle: where the
 //!   runtime makes the surface, each of its three frames reads back the picture the
 //!   stand-in for the other API wrote (its checks match our bytes), and each frame's hand-overs
 //!   (`external_acquires`, `external_releases`) are what the runtime's documented contract gives
 //!   for the frame's records; where the device exports no such handle, the refusal is counted.
+//! - Texture buffers over a Shared buffer (`newTextureWithDescriptor:offset:bytesPerRow:` of a
+//!   texture buffer's descriptor) of five formats, one made to be read, one to be written and one
+//!   to be both, each read, written, and read then written by the owned fixture `tb_word_formats`,
+//!   play with the IDs the stream recorded (each its index and `TextureWord::of_texture_buffer` of
+//!   its format, width and usage, which is the same on every device), no `id` line, and the texels
+//!   and values the CPU decodes, whichever form the device holds each in
+//!   (`metal::format::texel_buffer_form` of its format and usage: its own view or words), which the
+//!   test prints. Words decode to the CPU's values bit for bit; an own view's values are the
+//!   device's own conversion of each code, `PrecisionNote::DeviceTexelConversion`, which the
+//!   fixture's state records, within that note's recorded bound of the CPU's (lavapipe multiplies
+//!   by the reciprocal: one ulp). The texture buffer made to be read and written is words wherever
+//!   its format's own view reads none without a format (the Iris Xe's `BGRA8Unorm` and
+//!   `B5G6R5Unorm`), so each format plays on every device.
 //!
 //! The runtime's device is opened behind the hang tripwire, as every device open in this crate
 //! is (`gpu.rs`), its kernels kept in a cache the test owns ([`ScratchCache`]). Every device a test
@@ -143,10 +184,13 @@
 use crate::candidate::LayerOn;
 use crate::gpu::{self, DeviceType};
 use crate::replay::{
-    Backend, CommandBufferList, NewRuntime, PlayError, Player, ReadCopy, Report, StreamReader,
-    StreamWriter, Value, WAIT_COMPLETED,
+    gauge_records, Backend, CommandBufferList, NewRuntime, PlayError, Player, ReadCopy, Report,
+    StreamReader, StreamWriter, Value, HELD, WAIT_COMPLETED,
 };
 use crate::ScratchDir;
+use metal2vulkan::metal::format::{texel_buffer_form, TexelBufferForm};
+use metal2vulkan::metal::resource_word::TextureWord;
+use metal2vulkan::metal::TextureUsage;
 use metal2vulkan_devtools::metallib::{metallib, wrap, MtlbFunction};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -789,6 +833,295 @@ fn a_layered_pass_plays_and_its_draw_renders_the_layer_it_selects() {
     assert_eq!(read("cb12-obj7.cover"), b"-");
 }
 
+/// The patch draw [`patch_draws`] plays, twice: with no patch index buffer, then with one.
+#[derive(Clone, Copy, Debug)]
+enum PatchDraw {
+    /// `drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:`,
+    /// under no control-point index type.
+    Indirect,
+    /// `drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:
+    /// controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:`, under
+    /// `UInt16`.
+    Indexed,
+    /// `drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:
+    /// controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:`, under `UInt32`.
+    IndexedIndirect,
+}
+
+impl PatchDraw {
+    /// The state's `MTLTessellationControlPointIndexType` and the size of an index of it.
+    fn index_type(self) -> (u64, u64) {
+        match self {
+            PatchDraw::Indirect => (0, 0),
+            PatchDraw::Indexed => (1, 2),
+            PatchDraw::IndexedIndirect => (2, 4),
+        }
+    }
+}
+
+/// What a patch draw of [`patch_draws`] leaves in its 16 slots of four floats, as Metal draws it
+/// (the runtime's `every_device_reads_control_points_and_patch_indices_through_their_index_
+/// buffers` holds the Apple M3 Max's runs): three patches of two instances from patch 1 and base
+/// instance 3, whose positions 1 and 4 cull. Patch `p` is patch `6 - p` through the patch index
+/// buffer, `p` without one; its control point `j` is element `40 - (1 + pid * 3 + j)` of the
+/// layout through the control-point index buffer (`100 + ` that element), `pid * 3 + j` under no
+/// index type; and instance `iid` writes its three values and `iid` to slot
+/// `(iid % 2) * 8 + pid % 8`.
+fn patch_slots(draw: PatchDraw, indexed_patches: bool) -> Vec<u8> {
+    let mut slots = vec![0f32; 16 * 4];
+    for iid in 3..5u32 {
+        for p in [2u32, 3] {
+            let pid = if indexed_patches { 6 - p } else { p };
+            let value = |j: u32| match draw {
+                PatchDraw::Indirect => (100 + pid * 3 + j) as f32,
+                _ => (100 + 40 - (1 + pid * 3 + j)) as f32,
+            };
+            let slot = ((iid % 2) * 8 + pid % 8) as usize;
+            slots[slot * 4..slot * 4 + 4].copy_from_slice(&[
+                value(0),
+                value(1),
+                value(2),
+                iid as f32,
+            ]);
+        }
+    }
+    slots.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A stream of `draw` of the owned fixture `engine/tess_indexed_patches.ll`'s post-tessellation
+/// vertex function (rasterization disabled; one `float` per control point from buffer 1 through
+/// a `PerPatchControlPoint` layout; factors per patch under the integer partition; the record's
+/// control-point index type `draw`'s), twice in one pass: with a nil patch index buffer into the
+/// buffer #12, then through the patch index buffer #9 at offset 4 into #13. Each draws three
+/// patches of two instances from patch 1 and base instance 3, directly or from the indirect
+/// buffer #11, and reads its control-point indices one index into #10. The stream checks both
+/// buffers against [`patch_slots`].
+fn patch_draws(dir: &ScratchDir, draw: PatchDraw) -> PathBuf {
+    written(dir, |w| {
+        let ll = metal2vulkan_devtools::engine_dir().join("tess_indexed_patches.ll");
+        let library = w.blob(&library_of(dir, &ll, &[("tess_indexed_patches", 0, 1)]))?;
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        w.call("newCommandQueue", 1, 2, &[], &[])?;
+        let made = [Value::Blob(library)];
+        w.call("newLibraryWithData:error:", 1, 3, &made, &[])?;
+        let name = [Value::Str("tess_indexed_patches".into())];
+        w.call("newFunctionWithName:", 3, 4, &name, &[])?;
+        let (index_type, index_size) = draw.index_type();
+        // Buffer 1: one `MTLVertexFormatFloat` per `MTLVertexStepFunctionPerPatchControlPoint`.
+        let layouts = vec![uints(&[
+            ("bufferIndex", 1),
+            ("stride", 4),
+            ("stepFunction", 4),
+            ("stepRate", 1),
+        ])];
+        let attributes = vec![uints(&[
+            ("attributeIndex", 0),
+            ("format", 28),
+            ("offset", 0),
+            ("bufferIndex", 1),
+        ])];
+        let vertices = Value::Map(vec![
+            ("layouts".into(), Value::List(layouts)),
+            ("attributes".into(), Value::List(attributes)),
+        ]);
+        // `MTLTessellationPartitionModeInteger`, half factors per patch, clockwise.
+        let tessellation = uints(&[
+            ("partitionMode", 1),
+            ("maxFactor", 16),
+            ("factorFormat", 0),
+            ("controlPointIndexType", index_type),
+            ("factorStepFunction", 1),
+            ("outputWinding", 0),
+        ]);
+        let Value::Map(mut tessellation) = tessellation else {
+            unreachable!("a map");
+        };
+        tessellation.push(("factorScaleEnabled".into(), Value::Bool(false)));
+        let pipeline = Value::Map(vec![
+            ("vertex".into(), Value::Object(4)),
+            ("color0PixelFormat".into(), Value::Uint(70)),
+            ("vertexDescriptor".into(), vertices),
+            ("rasterizationEnabled".into(), Value::Bool(false)),
+            ("tessellation".into(), Value::Map(tessellation)),
+        ]);
+        let made = "newRenderPipelineStateWithDescriptor:error:";
+        w.call(made, 1, 5, &[pipeline], &[])?;
+        // RGBA8Unorm, 4 by 4, shader-read and render-target, Private.
+        let target = uints(&[
+            ("textureType", 2),
+            ("pixelFormat", 70),
+            ("width", 4),
+            ("height", 4),
+            ("usage", 5),
+            ("storageMode", 2),
+        ]);
+        w.call("newTextureWithDescriptor:", 1, 6, &[target], &[])?;
+        // Triangle factors in half precision, 1 at every edge and inside; an edge of 0 culls
+        // positions 1 and 4.
+        let one = 0x3c00u16;
+        let factors: Vec<u8> = (0..8u32)
+            .flat_map(|p| match p == 1 || p == 4 {
+                true => [0, one, one, one],
+                false => [one; 4],
+            })
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let points: Vec<u8> = (0..48)
+            .flat_map(|m| (100.0 + m as f32).to_le_bytes())
+            .collect();
+        let words =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let patch_indices = words(&[99, 6, 5, 4, 3, 2, 1, 0]);
+        let indices: Vec<u32> = (0..41).map(|i| 40 - i).collect();
+        let control_points: Vec<u8> = match index_size {
+            2 => indices
+                .iter()
+                .flat_map(|&i| (i as u16).to_le_bytes())
+                .collect(),
+            _ => words(&indices),
+        };
+        // `MTLDrawPatchIndirectArguments`: three patches, two instances, from patch 1 and base
+        // instance 3.
+        let arguments = words(&[3, 2, 1, 3]);
+        let zeros = vec![0u8; 16 * 16];
+        let buffers = [
+            (7, factors),
+            (8, points),
+            (9, patch_indices),
+            (10, control_points),
+            (11, arguments),
+            (12, zeros.clone()),
+            (13, zeros),
+        ];
+        for (id, bytes) in buffers {
+            let length = bytes.len() as u64;
+            let args = [Value::Bytes(bytes), Value::Uint(length), Value::Uint(0)];
+            w.call("newBufferWithBytes:length:options:", 1, id, &args, &[])?;
+        }
+        w.call("MTLRenderPassDescriptor.new", 0, 14, &[], &[])?;
+        let pass = uints(&[("renderTargetWidth", 4), ("renderTargetHeight", 4)]);
+        w.call("m2v.setPass", 14, 0, &[pass], &[])?;
+        let Value::Map(mut color) = uints(&[("level", 0), ("loadAction", 2), ("storeAction", 1)])
+        else {
+            unreachable!("a map");
+        };
+        color.push(("texture".into(), Value::Object(6)));
+        let args = [Value::Uint(0), Value::Map(color)];
+        w.call("m2v.setColorAttachment", 14, 0, &args, &[])?;
+        w.call("commandBuffer", 2, 15, &[], &[])?;
+        let pass = [Value::Object(14)];
+        w.call("renderCommandEncoderWithDescriptor:", 15, 16, &pass, &[])?;
+        w.call("setRenderPipelineState:", 16, 0, &[Value::Object(5)], &[])?;
+        let points = [Value::Object(8), Value::Uint(0), Value::Uint(1)];
+        w.call("setVertexBuffer:offset:atIndex:", 16, 0, &points, &[])?;
+        let factors = [Value::Object(7), Value::Uint(0), Value::Uint(0)];
+        let set = "setTessellationFactorBuffer:offset:instanceStride:";
+        w.call(set, 16, 0, &factors, &[])?;
+        for (out, patches) in [(12, None), (13, Some(9))] {
+            let bound = [Value::Object(out), Value::Uint(0), Value::Uint(0)];
+            w.call("setVertexBuffer:offset:atIndex:", 16, 0, &bound, &[])?;
+            let (patches, offset) = match patches {
+                Some(id) => (Value::Object(id), Value::Uint(4)),
+                None => (Value::Nil, Value::Uint(0)),
+            };
+            let control_points = [Value::Object(10), Value::Uint(index_size)];
+            let indirect = [Value::Object(11), Value::Uint(0)];
+            let (selector, args) = match draw {
+                PatchDraw::Indirect => (
+                    "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:\
+                     indirectBufferOffset:",
+                    [[Value::Uint(3), patches, offset].as_slice(), &indirect].concat(),
+                ),
+                PatchDraw::Indexed => (
+                    "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:\
+                     patchIndexBufferOffset:controlPointIndexBuffer:\
+                     controlPointIndexBufferOffset:instanceCount:baseInstance:",
+                    [
+                        [
+                            Value::Uint(3),
+                            Value::Uint(1),
+                            Value::Uint(3),
+                            patches,
+                            offset,
+                        ]
+                        .as_slice(),
+                        &control_points,
+                        &[Value::Uint(2), Value::Uint(3)],
+                    ]
+                    .concat(),
+                ),
+                PatchDraw::IndexedIndirect => (
+                    "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:\
+                     controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:\
+                     indirectBufferOffset:",
+                    [
+                        [Value::Uint(3), patches, offset].as_slice(),
+                        &control_points,
+                        &indirect,
+                    ]
+                    .concat(),
+                ),
+            };
+            w.call(selector, 16, 0, &args, &[])?;
+        }
+        w.call("endEncoding", 16, 0, &[], &[])?;
+        w.call("commit", 15, 0, &[], &[])?;
+        w.call(WAIT_COMPLETED, 15, 0, &[], &[])?;
+        for (out, indexed_patches) in [(12, false), (13, true)] {
+            let sum = Sha256::digest(patch_slots(draw, indexed_patches));
+            let sum = Value::List(vec![Value::Bytes(sum.to_vec())]);
+            w.call("m2v.check", 0, 0, &[Value::Object(out)], &[("sha256", sum)])?;
+        }
+        Ok(())
+    })
+}
+
+/// `draw`'s stream ([`patch_draws`]) played: both draws play, nothing skipped, and each reads its
+/// control points, patch index and factors as Metal does, so both checks match.
+fn patch_draws_play(test: &str, draw: PatchDraw) {
+    let dir = ScratchDir::new(&format!("rt-replay-{test}")).unwrap();
+    let path = patch_draws(&dir, draw);
+    let (report, _) = play(test, &path);
+    let executed = &report.total.executed;
+    for skipped in [
+        "skipped_encoders",
+        "skipped_render_states",
+        "skipped_draws",
+        "skipped_calls",
+        "skipped_objects",
+    ] {
+        assert_eq!(executed[skipped], 0, "{draw:?} {skipped}: {executed:?}");
+    }
+    assert_eq!(report.first_skip, None, "{draw:?}");
+    assert_eq!(report.checks.len(), 2, "{draw:?}");
+    for check in &report.checks {
+        assert_eq!(Some(check.sha256), check.recorded, "{draw:?}");
+    }
+}
+
+/// `drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:`
+/// plays as the runtime's `draw_patches_indirect`, with and without a patch index buffer.
+#[test]
+fn an_indirect_patch_draw_plays_on_the_new_runtime() {
+    patch_draws_play("patches-indirect", PatchDraw::Indirect);
+}
+
+/// `drawIndexedPatches:patchStart:patchCount:...:instanceCount:baseInstance:` plays as the
+/// runtime's `draw_indexed_patches`, its 16-bit control-point indices at their offset, with and
+/// without a patch index buffer.
+#[test]
+fn an_indexed_patch_draw_plays_on_the_new_runtime() {
+    patch_draws_play("indexed-patches", PatchDraw::Indexed);
+}
+
+/// `drawIndexedPatches:...:indirectBuffer:indirectBufferOffset:` plays as the runtime's
+/// `draw_indexed_patches_indirect`, its 32-bit control-point indices at their offset, with and
+/// without a patch index buffer.
+#[test]
+fn an_indirect_indexed_patch_draw_plays_on_the_new_runtime() {
+    patch_draws_play("indexed-patches-indirect", PatchDraw::IndexedIndirect);
+}
+
 /// A play's report carries the runtime's stage sums among its executed counters, with the part
 /// from scheduling to GPU start under earlier spans and the completion thread's steps, which add
 /// up to the span from GPU end to handlers, and its stage histograms as each frame ended and at
@@ -894,6 +1227,196 @@ fn a_draw_of_points_plays_on_the_new_runtime() {
         assert_eq!(executed[skipped], 0, "{skipped}: {executed:?}");
     }
     assert_eq!(report.first_skip, None);
+}
+
+/// A stream of the render fixture's triangle drawn from an indirect buffer into a pass whose
+/// target its setter clears red, the target copied to a buffer that the stream checks green
+/// (`green`). Vertex 0 is a blue one at the target's centre, and vertices 1 to 3 the green
+/// triangle over the whole target, so only a draw from vertex 1 covers it green. With `indexed`
+/// none, `drawPrimitives:indirectBuffer:indirectBufferOffset:` reads
+/// `MTLDrawPrimitivesIndirectArguments` at byte 16 of #15: three vertices of one instance from
+/// vertex 1. With `UInt16` or `UInt32` (`MTLIndexType` 0 or 1),
+/// `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:
+/// indirectBufferOffset:` reads `MTLDrawIndexedPrimitivesIndirectArguments` at byte 20 of #15:
+/// three indices of one instance from index 1 of #16 past its offset of one index, whose indices
+/// 7, 7, 1, 2, 3 make indices 1, 2 and 3 of the draw vertices 1, 2 and 3.
+fn indirect_draw(dir: &ScratchDir, green: &[u8], indexed: Option<u64>) -> PathBuf {
+    written(dir, |w| {
+        let library = w.blob(&render_library(dir))?;
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        w.call("newCommandQueue", 1, 2, &[], &[])?;
+        w.call(
+            "newLibraryWithData:error:",
+            1,
+            3,
+            &[Value::Blob(library)],
+            &[],
+        )?;
+        let vertex = [Value::Str("colored_vertex".into())];
+        w.call("newFunctionWithName:", 3, 4, &vertex, &[])?;
+        let fragment = [Value::Str("colored_fragment".into())];
+        w.call("newFunctionWithName:", 3, 5, &fragment, &[])?;
+        let pipeline = Value::Map(vec![
+            ("vertex".into(), Value::Object(4)),
+            ("fragment".into(), Value::Object(5)),
+            ("color0PixelFormat".into(), Value::Uint(70)),
+        ]);
+        let made = "newRenderPipelineStateWithDescriptor:error:";
+        w.call(made, 1, 6, &[pipeline], &[])?;
+        // RGBA8Unorm, 4 by 4, shader-read and render-target, Private.
+        let target = uints(&[
+            ("textureType", 2),
+            ("pixelFormat", 70),
+            ("width", 4),
+            ("height", 4),
+            ("usage", 5),
+            ("storageMode", 2),
+        ]);
+        w.call("newTextureWithDescriptor:", 1, 7, &[target], &[])?;
+        let positions = floats(&[0.0, 0.0, -1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+        let colors: Vec<f32> = ([0.0, 0.0, 1.0, 1.0].into_iter())
+            .chain([0.0, 1.0, 0.0, 1.0].repeat(3))
+            .collect();
+        let colors = floats(&colors);
+        let words =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let (arguments, indices) = match indexed {
+            None => (words(&[99, 99, 99, 99, 3, 1, 1, 0]), None),
+            Some(index_type) => {
+                let indices: &[u32] = &[7, 7, 1, 2, 3];
+                let indices: Vec<u8> = match index_type {
+                    0 => indices
+                        .iter()
+                        .flat_map(|&i| (i as u16).to_le_bytes())
+                        .collect(),
+                    _ => words(indices),
+                };
+                (words(&[99, 99, 99, 99, 99, 3, 1, 1, 0, 0]), Some(indices))
+            }
+        };
+        let buffers = [(8, positions), (9, colors), (15, Value::Bytes(arguments))];
+        let indices = indices.map(|indices| (16, Value::Bytes(indices)));
+        for (id, bytes) in buffers.into_iter().chain(indices) {
+            let Value::Bytes(data) = &bytes else {
+                unreachable!("bytes");
+            };
+            let length = data.len() as u64;
+            let args = [bytes.clone(), Value::Uint(length), Value::Uint(0)];
+            w.call("newBufferWithBytes:length:options:", 1, id, &args, &[])?;
+        }
+        let shared = [Value::Uint(64), Value::Uint(0)];
+        w.call("newBufferWithLength:options:", 1, 10, &shared, &[])?;
+        w.call("MTLRenderPassDescriptor.new", 0, 11, &[], &[])?;
+        let pass = uints(&[("renderTargetWidth", 4), ("renderTargetHeight", 4)]);
+        w.call("m2v.setPass", 11, 0, &[pass], &[])?;
+        let Value::Map(mut color) = uints(&[("level", 0), ("loadAction", 2), ("storeAction", 1)])
+        else {
+            unreachable!("a map");
+        };
+        color.push(("texture".into(), Value::Object(7)));
+        let red = [("red", 1.0), ("green", 0.0), ("blue", 0.0), ("alpha", 1.0)]
+            .map(|(key, value)| (key.into(), Value::F64(value)));
+        color.push(("clearColor".into(), Value::Map(red.to_vec())));
+        let args = [Value::Uint(0), Value::Map(color)];
+        w.call("m2v.setColorAttachment", 11, 0, &args, &[])?;
+        w.call("commandBuffer", 2, 12, &[], &[])?;
+        let pass = [Value::Object(11)];
+        w.call("renderCommandEncoderWithDescriptor:", 12, 13, &pass, &[])?;
+        w.call("setRenderPipelineState:", 13, 0, &[Value::Object(6)], &[])?;
+        for (buffer, index) in [(8, 0), (9, 1)] {
+            let args = [Value::Object(buffer), Value::Uint(0), Value::Uint(index)];
+            w.call("setVertexBuffer:offset:atIndex:", 13, 0, &args, &[])?;
+        }
+        // MTLPrimitiveTypeTriangle.
+        match indexed {
+            None => {
+                let draw = [Value::Uint(3), Value::Object(15), Value::Uint(16)];
+                let selector = "drawPrimitives:indirectBuffer:indirectBufferOffset:";
+                w.call(selector, 13, 0, &draw, &[])?;
+            }
+            Some(index_type) => {
+                let size = if index_type == 0 { 2 } else { 4 };
+                let draw = [
+                    Value::Uint(3),
+                    Value::Uint(index_type),
+                    Value::Object(16),
+                    Value::Uint(size),
+                    Value::Object(15),
+                    Value::Uint(20),
+                ];
+                let selector = "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:\
+                                indirectBuffer:indirectBufferOffset:";
+                w.call(selector, 13, 0, &draw, &[])?;
+            }
+        }
+        w.call("endEncoding", 13, 0, &[], &[])?;
+        w.call("blitCommandEncoder", 12, 14, &[], &[])?;
+        let copy = [
+            Value::Object(7),
+            Value::Uint(0),
+            Value::Uint(0),
+            uints(&[("x", 0), ("y", 0), ("z", 0)]),
+            uints(&[("width", 4), ("height", 4), ("depth", 1)]),
+            Value::Object(10),
+            Value::Uint(0),
+            Value::Uint(16),
+            Value::Uint(64),
+        ];
+        let selector = "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:\
+                        destinationOffset:destinationBytesPerRow:destinationBytesPerImage:";
+        w.call(selector, 14, 0, &copy, &[])?;
+        w.call("endEncoding", 14, 0, &[], &[])?;
+        w.call("commit", 12, 0, &[], &[])?;
+        w.call(WAIT_COMPLETED, 12, 0, &[], &[])?;
+        let sum = Value::List(vec![Value::Bytes(Sha256::digest(green).to_vec())]);
+        w.call("m2v.check", 0, 0, &[Value::Object(10)], &[("sha256", sum)])
+    })
+}
+
+/// [`indirect_draw`]'s stream with `indexed` played: the draw reads its arguments, and its
+/// indices, at their offsets, nothing skipped, and the target reads green.
+fn indirect_draw_plays(test: &str, indexed: Option<u64>) {
+    let dir = ScratchDir::new(&format!("rt-replay-{test}")).unwrap();
+    let green: Vec<u8> = [0u8, 255, 0, 255].repeat(16);
+    let path = indirect_draw(&dir, &green, indexed);
+    let (report, _) = play(test, &path);
+    let executed = &report.total.executed;
+    for skipped in [
+        "skipped_encoders",
+        "skipped_render_states",
+        "skipped_draws",
+        "skipped_calls",
+        "skipped_objects",
+    ] {
+        assert_eq!(executed[skipped], 0, "{indexed:?} {skipped}: {executed:?}");
+    }
+    assert_eq!(report.first_skip, None, "{indexed:?}");
+    assert_eq!(
+        Some(report.checks[0].sha256),
+        report.checks[0].recorded,
+        "{indexed:?}"
+    );
+}
+
+/// `drawPrimitives:indirectBuffer:indirectBufferOffset:` plays as the runtime's
+/// `draw_primitives_indirect`.
+#[test]
+fn an_indirect_draw_plays_on_the_new_runtime() {
+    indirect_draw_plays("indirect-draw", None);
+}
+
+/// `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:
+/// indirectBufferOffset:` plays as the runtime's `draw_indexed_primitives_indirect`, of 16-bit
+/// indices.
+#[test]
+fn an_indirect_indexed_draw_of_16_bit_indices_plays_on_the_new_runtime() {
+    indirect_draw_plays("indirect-indexed-draw-16", Some(0));
+}
+
+/// The same draw of 32-bit indices.
+#[test]
+fn an_indirect_indexed_draw_of_32_bit_indices_plays_on_the_new_runtime() {
+    indirect_draw_plays("indirect-indexed-draw-32", Some(1));
 }
 
 /// A colour attachment's `depthPlane` plays as the runtime's: of an `RGBA8Unorm` 3D texture
@@ -1306,22 +1829,40 @@ fn a_visibility_result_mode_the_runtime_refuses_is_counted_by_its_kind() {
     assert!(lines.iter().any(|l| l == line), "{lines:?}");
 }
 
-/// In an `Accumulate` pass, `Counting` (call 18) and `Boolean` (call 20) are the runtime's gap,
-/// skipped and counted, the draws drawn and the buffer's bytes as they were.
+/// In an `Accumulate` pass, `Counting` (call 18) and `Boolean` (call 20) play as in a `Reset`
+/// pass: each writes its draw's 16 samples into its word, nothing skipped.
 #[test]
-fn an_accumulated_visibility_result_mode_is_counted_by_its_gap() {
+fn an_accumulate_pass_s_visibility_results_play_as_a_reset_pass_s() {
     let dir = ScratchDir::new("rt-replay-visibility-accumulate").unwrap();
-    let path = visibility_results(&dir, 1, false, [UNWRITTEN; 3]);
-    let (report, lines) = play("visibility-accumulate", &path);
+    let path = visibility_results(&dir, 1, false, [16, 16, UNWRITTEN]);
+    let (report, _) = play("visibility-accumulate", &path);
     assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
     let executed = &report.total.executed;
-    assert_eq!(executed["skipped_render_commands"], 2, "{executed:?}");
+    assert_eq!(executed["skipped_render_commands"], 0, "{executed:?}");
     assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
-    assert_eq!(report.first_skip, Some((0, 18)));
-    let line =
-        "skipped render commands Draw { kind: AccumulatedVisibilityResults } 2, the first at \
-                frame 0, call 18";
-    assert!(lines.iter().any(|l| l == line), "{lines:?}");
+    assert_eq!(report.first_skip, None);
+}
+
+/// `--live-texture` of a format the runtime holds as its planes (`RGB8_420_2P`) holds a texture
+/// held as its planes, which the device counts live (`rt::Gauges::two_plane_textures`), so a play
+/// runs the contents it chooses beside one; a device whose limits hold no second-plane array
+/// refuses it as `Gap::YCbCrPlanes`. Ending the play drops it.
+#[test]
+fn a_live_two_plane_texture_counts_live_through_the_play() {
+    use metal2vulkan_runtime as rt;
+    let cache = ScratchCache::new().unwrap();
+    let device = rt_device(&cache);
+    let counters = device.counters();
+    let backend = NewRuntime::new(device, gpu::TEST_DEVICE).unwrap();
+    match backend.with_live_texture(rt::PixelFormat::RGB84202P) {
+        Ok(backend) => {
+            assert_eq!(counters.gauges().two_plane_textures, 1);
+            let ended = backend.end();
+            assert!(ended.zero, "{:?}", ended.gauges);
+        }
+        Err(rt::Error::Unsupported(rt::Gap::YCbCrPlanes { .. })) => {}
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[test]
@@ -1560,6 +2101,11 @@ fn fragment_buffers_bound_through_a_range_fill_the_slots_from_its_location() {
 /// A texture the play skips (#16): RGB10A8_2P_XR10 over a surface of two planes (buffer #15's),
 /// which reads across them.
 fn across_planes(w: &mut StreamWriter<File>) -> std::io::Result<()> {
+    across_planes_as(w, 16)
+}
+
+/// [`across_planes`]'s make, its result `result` (0: the recording's run refused it).
+fn across_planes_as(w: &mut StreamWriter<File>, result: u64) -> std::io::Result<()> {
     let pages = [Value::Uint(4096), Value::Uint(0)];
     w.call("newBufferWithLength:options:", 1, 15, &pages, &[])?;
     let texture = uints(&[
@@ -1590,7 +2136,118 @@ fn across_planes(w: &mut StreamWriter<File>) -> std::io::Result<()> {
         ("facts".into(), facts),
     ]);
     let surface = "newTextureWithDescriptor:iosurface:plane:";
-    w.call(surface, 15, 16, &[texture, plane], &[])
+    w.call(surface, 15, result, &[texture, plane], &[])
+}
+
+/// A texture over a surface's planes that reads across them, whose make the recording's run
+/// refused (its result 0: the program got nil), makes nothing and skips nothing: the play goes
+/// on past it, and the draw after it plays.
+#[test]
+fn a_refused_texture_across_a_surface_s_planes_makes_nothing() {
+    let dir = ScratchDir::new("rt-replay-across-planes-refused").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| across_planes_as(w, 0);
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, _) = play("across-planes-refused", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let executed = &report.total.executed;
+    assert_eq!(
+        executed["skipped_surfaces_across_planes"], 0,
+        "{executed:?}"
+    );
+    assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
+}
+
+/// A pipeline state the recording's run refused (its result 0: the program got nil) that the
+/// runtime makes is dropped at once and counted by its selector: the play goes on, and the draw
+/// after it, of the state the recording made, plays.
+#[test]
+fn a_state_the_recording_refused_is_made_dropped_and_counted() {
+    let dir = ScratchDir::new("rt-replay-refused-state").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| {
+        let pipeline = Value::Map(vec![
+            ("vertex".into(), Value::Object(4)),
+            ("fragment".into(), Value::Object(5)),
+            ("color0PixelFormat".into(), Value::Uint(70)),
+        ]);
+        w.call(
+            "newRenderPipelineStateWithDescriptor:error:",
+            1,
+            0,
+            &[pipeline],
+            &[],
+        )
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("refused-state", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "made where the recording's run refused them, dropped \
+                newRenderPipelineStateWithDescriptor:error: 1, the first at frame 0, call ";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    assert_eq!(report.total.executed["skipped_draws"], 0);
+}
+
+/// An indirect command buffer the recording's run refused (its result 0) makes nothing, counted,
+/// and the program's nil in a residency list uses nothing: the draw after them plays.
+#[test]
+fn a_refused_indirect_command_buffer_makes_nothing_and_its_nil_uses_nothing() {
+    let dir = ScratchDir::new("rt-replay-refused-icb").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let refused = |w: &mut StreamWriter<File>| {
+        let descriptor = uints(&[("commandTypes", 15), ("maxVertexBufferBindCount", 31)]);
+        let at = [descriptor, Value::Uint(64), Value::Uint(0)];
+        let made = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+        w.call(made, 1, 0, &at, &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, refused, |w| {
+        let uses = [Value::List(vec![Value::Nil]), Value::Uint(3)];
+        w.call("useResources:count:usage:", 13, 0, &uses, &[])?;
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("refused-icb", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "not made, as the recording's run refused them, \
+                newIndirectCommandBufferWithDescriptor:maxCommandCount:options: 1, the first at \
+                frame 0, call ";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    let executed = &report.total.executed;
+    assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
+}
+
+/// A texture buffer the device makes (`newTextureWithDescriptor:` of `MTLTextureTypeTextureBuffer`)
+/// is a skipped texture, counted by its cause, and the play goes on: the draw after it plays.
+#[test]
+fn a_device_s_texture_buffer_is_a_skipped_texture() {
+    let dir = ScratchDir::new("rt-replay-device-texture-buffer").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let made = |w: &mut StreamWriter<File>| {
+        let texture = uints(&[
+            ("textureType", 9),
+            ("pixelFormat", 70),
+            ("width", 4),
+            ("height", 1),
+            ("usage", 1),
+            ("storageMode", 0),
+        ]);
+        w.call("newTextureWithDescriptor:", 1, 16, &[texture], &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, made, |w| {
+        vertices(w)?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("device-texture-buffer", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let line = "skipped textures TextureBuffer of the device's own bytes 1, the first at frame 0";
+    assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+    assert_eq!(report.total.executed["skipped_draws"], 0);
 }
 
 /// A render encoder's residency declarations of a skipped object count it as a skipped call, as
@@ -1662,6 +2319,71 @@ fn a_skipped_texture_bound_to_the_vertex_stage_through_a_range_skips_draws_while
         "{executed:?}"
     );
     assert_eq!(executed["skipped_draws"], 1, "{executed:?}");
+}
+
+/// A texture make the runtime answers with a typed gap on every device, a texture of
+/// `MTLPixelFormatUnspecialized` (`Gap::TextureFormat`), makes a skipped object (#15), counted by
+/// the gap with its frame and call, and the play goes on: the draw while #15 is bound to fragment
+/// slot 0 is skipped, and the one after a nil takes it off covers the target green. The same make where the recording's run
+/// refused it too (result 0: the program got nil) skips nothing and is counted as refused there
+/// too; an ordinary texture's make the recording's run refused, which the runtime makes, is
+/// dropped at once and counted by its pixel format.
+#[test]
+fn a_texture_make_the_runtime_answers_with_a_gap_is_a_skipped_object_and_the_play_goes_on() {
+    let dir = ScratchDir::new("rt-replay-texture-gap").unwrap();
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let texture = |pixel_format| {
+        uints(&[
+            ("textureType", 2),
+            ("pixelFormat", pixel_format),
+            ("width", 4),
+            ("height", 4),
+            ("usage", 4),
+            ("storageMode", 2),
+        ])
+    };
+    let make = |w: &mut StreamWriter<File>| {
+        // MTLPixelFormatUnspecialized; MTLPixelFormatRGBA8Unorm.
+        let (unspecialized, plain) = (texture(263), texture(70));
+        let made = "newTextureWithDescriptor:";
+        w.call(made, 1, 15, std::slice::from_ref(&unspecialized), &[])?;
+        w.call(made, 1, 0, &[unspecialized], &[])?;
+        w.call(made, 1, 0, &[plain], &[])
+    };
+    let path = range_draw(&dir, "colored_fragment", &green, make, |w| {
+        vertices(w)?;
+        let bind = "setFragmentTexture:atIndex:";
+        w.call(bind, 13, 0, &[Value::Object(15), Value::Uint(0)], &[])?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])?;
+        w.call(bind, 13, 0, &[Value::Nil, Value::Uint(0)], &[])?;
+        w.call(DRAW, 13, 0, &TRIANGLE, &[])
+    });
+    let (report, lines) = play("texture-gap", &path);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
+    let executed = &report.total.executed;
+    for (counted, expected) in [
+        ("skipped_textures", 1),
+        ("textures_refused_as_recorded", 1),
+        ("textures_dropped_where_recorded_refused", 1),
+        ("skipped_draws", 1),
+    ] {
+        assert_eq!(executed[counted], expected, "{counted}: {executed:?}");
+    }
+    let gap =
+        "TextureFormat { pixel_format: Unspecialized, cause: Word } 1, the first at frame 0, call ";
+    let skipped = format!("skipped textures {gap}");
+    let refused = format!("textures refused as the recording's run refused them {gap}");
+    let dropped = "textures made where the recording's run refused them, dropped RGBA8Unorm 1, \
+                   the first at frame 0, call ";
+    for line in [skipped.as_str(), refused.as_str(), dropped] {
+        assert!(
+            lines.iter().any(|l| l.starts_with(line)),
+            "{line}: {lines:?}"
+        );
+    }
+    let sum = "textures made 1, skipped 1, refused as the recording's run refused 1, made where \
+               it refused them and dropped 1";
+    assert!(lines.iter().any(|l| l == sum), "{lines:?}");
 }
 
 /// `setFragmentTextures:withRange:` binds from the range's location: of a red texel's texture
@@ -1807,6 +2529,337 @@ fn a_kernel_reads_and_writes_the_textures_a_range_binds() {
         .collect();
     assert_eq!(rows, inverse, "{lines:?}");
     assert_eq!(report.first_skip, None);
+}
+
+/// A texture buffer format of [`texture_buffer_stream`]: its `MTLPixelFormat`, its texel's bytes,
+/// and its texel's value from its bytes (each channel's code over its largest, correctly rounded
+/// in `f32`, as the CPU's division is; a missing colour channel 0, a missing alpha 1).
+struct TexelBufferCase {
+    format: metal2vulkan_runtime::PixelFormat,
+    bytes: usize,
+    /// The narrowest channel's bits, which sets the bound of an own view's conversion.
+    bits: u32,
+    value: fn(&[u8]) -> [f32; 4],
+}
+
+/// Each channel's code over its largest.
+fn unorm(code: u32, bits: u32) -> f32 {
+    code as f32 / ((1u32 << bits) - 1) as f32
+}
+
+/// The cases of [`texture_buffer_stream`]: a format Vulkan requires as a storage texel buffer
+/// (`RGBA8Unorm`), and four a device holds as words or as their own view as it answers.
+fn texel_buffer_cases() -> Vec<TexelBufferCase> {
+    use metal2vulkan_runtime::PixelFormat as P;
+    vec![
+        TexelBufferCase {
+            format: P::RGBA8Unorm,
+            bytes: 4,
+            bits: 8,
+            value: |b| [0, 1, 2, 3].map(|i| unorm(u32::from(b[i]), 8)),
+        },
+        TexelBufferCase {
+            format: P::R8Unorm,
+            bytes: 1,
+            bits: 8,
+            value: |b| [unorm(u32::from(b[0]), 8), 0.0, 0.0, 1.0],
+        },
+        TexelBufferCase {
+            format: P::BGRA8Unorm,
+            bytes: 4,
+            bits: 8,
+            value: |b| [2, 1, 0, 3].map(|i| unorm(u32::from(b[i]), 8)),
+        },
+        TexelBufferCase {
+            format: P::B5G6R5Unorm,
+            bytes: 2,
+            bits: 5,
+            value: |b| {
+                let c = u32::from(u16::from_le_bytes([b[0], b[1]]));
+                [
+                    unorm(c >> 11, 5),
+                    unorm((c >> 5) & 63, 6),
+                    unorm(c & 31, 5),
+                    1.0,
+                ]
+            },
+        },
+        TexelBufferCase {
+            format: P::RGBA16Unorm,
+            bytes: 8,
+            bits: 16,
+            value: |b| {
+                let at = |i: usize| u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+                [0, 1, 2, 3].map(|i| unorm(at(i), 16))
+            },
+        },
+    ]
+}
+
+/// The texels of a texture buffer [`texture_buffer_stream`] makes, and the byte outside them.
+const TB_WIDTH: usize = 5;
+const TB_THREADS: usize = 8;
+const TB_SENTINEL: u8 = 0x5a;
+/// Where the read, the written and the read-written texture buffers lie in the data buffer.
+const TB_PLACES: [usize; 3] = [1024, 2048, 3072];
+/// The read-written texture buffer's usage: both, fixed at its making.
+const TB_READ_WRITE: TextureUsage = TextureUsage::SHADER_READ.union(TextureUsage::SHADER_WRITE);
+/// The usages the read, the written and the read-written texture buffers are made with.
+const TB_USAGES: [TextureUsage; 3] = [
+    TextureUsage::SHADER_READ,
+    TextureUsage::SHADER_WRITE,
+    TB_READ_WRITE,
+];
+
+/// The five texels of `case`'s source: byte `i` of the texels is `37 i + 11`.
+fn tb_texels(case: &TexelBufferCase) -> Vec<u8> {
+    (0..TB_WIDTH * case.bytes)
+        .map(|i| (37 * i + 11) as u8)
+        .collect()
+}
+
+/// Texel `t` of `texels`.
+fn tb_texel<'a>(case: &TexelBufferCase, texels: &'a [u8], t: usize) -> &'a [u8] {
+    &texels[t * case.bytes..(t + 1) * case.bytes]
+}
+
+/// A stream of `case`'s three texture buffers (read at slot 0, written at slot 1, read then
+/// written at slot 2) over Shared data buffer #10, at indices 1 to 3 with the IDs the program saw
+/// recorded, and one dispatch of `tb_word_formats` over eight threads: buffer #11 the values
+/// thread `t` writes (texel `t`'s value), #12 and #13 what it reads, #14 the widths.
+fn texture_buffer_stream(dir: &ScratchDir, case: &TexelBufferCase) -> PathBuf {
+    let ll = metal2vulkan_devtools::engine_dir().join("tb_word_formats.ll");
+    let texels = tb_texels(case);
+    written(dir, |w| {
+        let library = w.blob(&library_of(dir, &ll, &[("tb_word_formats", 2, 0)]))?;
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        w.call("newCommandQueue", 1, 2, &[], &[])?;
+        let data = [Value::Blob(library)];
+        w.call("newLibraryWithData:error:", 1, 3, &data, &[])?;
+        let kernel = [Value::Str("tb_word_formats".into())];
+        w.call("newFunctionWithName:", 3, 4, &kernel, &[])?;
+        let made = "newComputePipelineStateWithFunction:error:";
+        w.call(made, 1, 5, &[Value::Object(4)], &[])?;
+        let mut bytes = vec![TB_SENTINEL; 4096];
+        let [src, _, rw] = TB_PLACES;
+        bytes[src..src + texels.len()].copy_from_slice(&texels);
+        // The read-written texture buffer starts with the texels in reverse.
+        for t in 0..TB_WIDTH {
+            let at = rw + t * case.bytes;
+            let texel = tb_texel(case, &texels, TB_WIDTH - 1 - t);
+            bytes[at..at + case.bytes].copy_from_slice(texel);
+        }
+        let mut values = Vec::new();
+        for t in 0..TB_THREADS {
+            let v = match t < TB_WIDTH {
+                true => (case.value)(tb_texel(case, &texels, t)),
+                false => [0.25, 0.5, 0.75, 1.0],
+            };
+            values.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let buffers = [
+            (10, bytes),
+            (11, values),
+            (12, vec![0; 16 * TB_THREADS]),
+            (13, vec![0; 16 * TB_THREADS]),
+            (14, vec![0; 16]),
+        ];
+        for (id, data) in buffers {
+            let len = data.len() as u64;
+            let args = [Value::Bytes(data), Value::Uint(len), Value::Uint(0)];
+            w.call("newBufferWithBytes:length:options:", 1, id, &args, &[])?;
+        }
+        for (i, (at, usage)) in TB_PLACES.into_iter().zip(TB_USAGES).enumerate() {
+            let id = 20 + i as u64;
+            let descriptor = uints(&[
+                ("textureType", 9),
+                ("pixelFormat", u64::from(case.format.as_raw())),
+                ("width", TB_WIDTH as u64),
+                ("height", 1),
+                ("usage", u64::from(usage.as_raw())),
+                ("storageMode", 0),
+            ]);
+            let made = 40 + i as u64;
+            w.call("m2v.textureDescriptor", 0, made, &[descriptor], &[])?;
+            let args = [
+                Value::Object(made),
+                Value::Uint(at as u64),
+                Value::Uint(256),
+            ];
+            w.call(
+                "newTextureWithDescriptor:offset:bytesPerRow:",
+                10,
+                id,
+                &args,
+                &[],
+            )?;
+            let word = TextureWord::of_texture_buffer(case.format, TB_WIDTH as u32, usage)
+                .expect("a texture buffer's word")
+                .0;
+            let index = 1 + i as u64;
+            let seen = [("gpuResourceID", Value::Uint(index | u64::from(word) << 32))];
+            w.call("gpuResourceID", id, 0, &[], &seen)?;
+        }
+        w.call("commandBuffer", 2, 30, &[], &[])?;
+        w.call("computeCommandEncoder", 30, 31, &[], &[])?;
+        w.call("setComputePipelineState:", 31, 0, &[Value::Object(5)], &[])?;
+        for (buffer, index) in [(11, 0), (12, 1), (13, 2), (14, 3)] {
+            let args = [Value::Object(buffer), Value::Uint(0), Value::Uint(index)];
+            w.call("setBuffer:offset:atIndex:", 31, 0, &args, &[])?;
+        }
+        for (texture, index) in [(20, 0), (21, 1), (22, 2)] {
+            let args = [Value::Object(texture), Value::Uint(index)];
+            w.call("setTexture:atIndex:", 31, 0, &args, &[])?;
+        }
+        let size = |n| uints(&[("width", n), ("height", 1), ("depth", 1)]);
+        let dispatch = "dispatchThreads:threadsPerThreadgroup:";
+        w.call(
+            dispatch,
+            31,
+            0,
+            &[size(TB_THREADS as u64), size(TB_THREADS as u64)],
+            &[],
+        )?;
+        w.call("endEncoding", 31, 0, &[], &[])?;
+        w.call("commit", 30, 0, &[], &[])?;
+        w.call(WAIT_COMPLETED, 30, 0, &[], &[])
+    })
+}
+
+/// Whether `got` is within `PrecisionNote::DeviceTexelConversion`'s recorded bound of the CPU's
+/// `want`, for a format whose narrowest channel has `bits` bits: an 8- or 16-bit normalized code
+/// within one `f32` ulp, and a 4-, 5- or 6-bit channel within one ulp or, where the device widens
+/// it by replicating its bits, within 0.18 of a code (docs/API.md, the precision-note catalogue).
+fn within_texel_conversion(got: f32, want: f32, bits: u32) -> bool {
+    let ulp = (i64::from(got.to_bits()) - i64::from(want.to_bits())).abs() <= 1;
+    let code = 1.0 / ((1u32 << bits) - 1) as f32;
+    ulp || (bits < 8 && (got - want).abs() <= 0.18 * code)
+}
+
+/// Texture buffers of five formats play with the IDs the stream recorded and the CPU's texels and
+/// values, in the form the device holds each (the module's docs).
+#[test]
+fn texture_buffers_play_with_their_recorded_ids_and_the_cpu_s_texels() {
+    // An own view's values are the device's conversion of each code, which the fixture's state
+    // records as `PrecisionNote::DeviceTexelConversion`; the test takes them within its bound.
+    {
+        let dir = ScratchDir::new("rt-replay-texture-buffer-notes").unwrap();
+        let ll = metal2vulkan_devtools::engine_dir().join("tb_word_formats.ll");
+        let bytes = library_of(&dir, &ll, &[("tb_word_formats", 2, 0)]);
+        let library = metal2vulkan_runtime::Library::from_metallib(&bytes).unwrap();
+        let cache = ScratchCache::new().unwrap();
+        let device = rt_device(&cache);
+        let function = library.function("tb_word_formats").unwrap();
+        let descriptor = metal2vulkan_runtime::ComputePipelineDescriptor::new(
+            metal2vulkan_runtime::StageSource::Function(
+                metal2vulkan_runtime::FunctionDescriptor::new(function),
+            ),
+        );
+        let state =
+            (device.new_compute_pipeline_state(&descriptor, |s| Ok(vec![0; s.len()]))).unwrap();
+        let notes = state.precision_notes();
+        assert!(
+            notes.contains(&metal2vulkan_runtime::PrecisionNote::DeviceTexelConversion),
+            "tb_word_formats records no DeviceTexelConversion: {notes:?}"
+        );
+    }
+    let mut failed = Vec::new();
+    for case in texel_buffer_cases() {
+        let dir = ScratchDir::new("rt-replay-texture-buffers").unwrap();
+        let path = texture_buffer_stream(&dir, &case);
+        let cache = ScratchCache::new().unwrap();
+        let device = rt_device(&cache);
+        let profile = device.translator().profile();
+        // The read-only and write-only textures hold the format in one form, the read-written
+        // one (made with both usages) in its own: words wherever its own view reads none without
+        // a format (`texel_buffer_form`).
+        let form_of = |usage| match texel_buffer_form(case.format, usage, profile) {
+            Some(TexelBufferForm::Words(_)) => "words",
+            Some(TexelBufferForm::View(_)) => "own view",
+            None => "refused",
+        };
+        let read_form = form_of(TextureUsage::SHADER_READ);
+        let rw_form = form_of(TB_READ_WRITE);
+        let form = format!("{read_form}, read_write {rw_form}");
+        let test = format!("texture-buffers-{:?}", case.format);
+        let (report, lines, read) = play_on(device, &test, &path, |backend| {
+            [10, 12, 13, 14].map(|object| backend.read(object).unwrap())
+        });
+        let [data, reads, rw_reads, widths] = read;
+        let texels = tb_texels(&case);
+        let mut wrong = Vec::new();
+        let ids: Vec<String> = (report.lines().iter())
+            .filter(|l| l.starts_with("id "))
+            .cloned()
+            .collect();
+        if !ids.is_empty() {
+            wrong.push(format!("IDs other than the recorded ones: {ids:?}"));
+        }
+        if report.first_skip.is_some() {
+            wrong.push(format!("skipped: {lines:?}"));
+        }
+        // Words decode bit for bit; an own view is the device's conversion of each code
+        // (`PrecisionNote::DeviceTexelConversion`), within its recorded bound.
+        let agree = |form: &str, got: [f32; 4], want: [f32; 4]| {
+            (got.iter().zip(want)).all(|(&g, w)| match form {
+                "words" => g.to_bits() == w.to_bits(),
+                _ => within_texel_conversion(g, w, case.bits),
+            })
+        };
+        let floats = |b: &[u8], t: usize| -> [f32; 4] {
+            [0, 1, 2, 3].map(|c| {
+                let at = 16 * t + 4 * c;
+                f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+            })
+        };
+        for t in 0..TB_WIDTH {
+            let read = (case.value)(tb_texel(&case, &texels, t));
+            if !agree(read_form, floats(&reads, t), read) {
+                wrong.push(format!(
+                    "read {t}: {:?}, the CPU's {read:?}",
+                    floats(&reads, t)
+                ));
+            }
+            let first = (case.value)(tb_texel(&case, &texels, TB_WIDTH - 1 - t));
+            if !agree(rw_form, floats(&rw_reads, t), first) {
+                wrong.push(format!(
+                    "read_write {t}: {:?}, the CPU's {first:?}",
+                    floats(&rw_reads, t)
+                ));
+            }
+        }
+        // The written and the read-written texels are the source's codes; the bytes after them
+        // keep the sentinel.
+        for at in [TB_PLACES[1], TB_PLACES[2]] {
+            let end = at + texels.len();
+            if data[at..end] != texels[..] {
+                wrong.push(format!("texels at {at}: {:02x?}", &data[at..end]));
+            }
+            if data[end..at + 256].iter().any(|&b| b != TB_SENTINEL) {
+                wrong.push(format!("bytes after the texels at {at} changed"));
+            }
+        }
+        let widths: Vec<u32> = (widths.as_chunks::<4>().0.iter().take(3))
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        if widths != [5, 5, 5] {
+            wrong.push(format!("widths {widths:?}"));
+        }
+        match wrong.is_empty() {
+            true => eprintln!(
+                "TEXTURE-BUFFERS {:?} ({form}): recorded IDs, the CPU's texels and values",
+                case.format
+            ),
+            false => {
+                for w in &wrong {
+                    eprintln!("TEXTURE-BUFFERS {:?} ({form}): {w}", case.format);
+                }
+                failed.push(case.format);
+            }
+        }
+        drop(cache);
+    }
+    assert!(failed.is_empty(), "formats that differ: {failed:?}");
 }
 
 /// A compute encoder's four residency declarations play through the runtime before a dispatch:
@@ -2341,6 +3394,58 @@ fn a_two_copy_stream_s_managed_buffer_keeps_both_copies() {
     }
 }
 
+/// A two-copy stream's Managed buffer #3 of 4 bytes, written with zeros and announced; a command
+/// buffer that fills Shared #5 alone commits; 7s are written into #3 with no announcement; a
+/// command buffer that copies #3 into Shared #4 commits, and a check of #4 reads the 7s: the
+/// announcement is taken at the first commit whose encoders name the buffer, with the bytes
+/// written by then, as Metal on a discrete Mac GPU takes it, by the runtime's device copy or the
+/// player's own second copy.
+#[test]
+fn a_two_copy_stream_s_announcement_is_taken_at_the_first_commit_that_names_the_buffer() {
+    let dir = ScratchDir::new("rt-replay-first-naming-commit").unwrap();
+    let sum = |bytes: &[u8]| Value::List(vec![Value::Bytes(Sha256::digest(bytes).to_vec())]);
+    let path = written(&dir, |w| {
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        let identity = [("hasUnifiedMemory", Value::Bool(false))];
+        w.call("m2v.deviceIdentity", 1, 0, &[], &identity)?;
+        w.call("newCommandQueue", 1, 2, &[], &[])?;
+        // #3 Managed (MTLResourceStorageModeManaged, 1 << 4), #4 and #5 Shared, 4 bytes each.
+        let made = "newBufferWithLength:options:";
+        for (id, options) in [(3, 16), (4, 0), (5, 0)] {
+            w.call(made, 1, id, &[Value::Uint(4), Value::Uint(options)], &[])?;
+        }
+        let range = uints(&[("location", 0), ("length", 4)]);
+        let write = |w: &mut StreamWriter<File>, byte: u8| {
+            let pairs = [Value::Uint(0), Value::Bytes(vec![byte; 4])];
+            w.call("m2v.write", 3, 0, &pairs, &[])
+        };
+        // One blit command in an encoder of command buffer `cb`.
+        let blit = |w: &mut StreamWriter<File>, cb, selector: &str, args: Vec<Value>| {
+            w.call("commandBuffer", 2, cb, &[], &[])?;
+            w.call("blitCommandEncoder", cb, cb + 1, &[], &[])?;
+            w.call(selector, cb + 1, 0, &args, &[])?;
+            w.call("endEncoding", cb + 1, 0, &[], &[])?;
+            w.call("commit", cb, 0, &[], &[])?;
+            w.call(WAIT_COMPLETED, cb, 0, &[], &[])
+        };
+        write(w, 0)?;
+        w.call("didModifyRange:", 3, 0, std::slice::from_ref(&range), &[])?;
+        let fill = vec![Value::Object(5), range.clone(), Value::Uint(1)];
+        blit(w, 10, "fillBuffer:range:value:", fill)?;
+        write(w, 7)?;
+        let (zero, four) = (Value::Uint(0), Value::Uint(4));
+        let copy = vec![Value::Object(3), zero.clone(), Value::Object(4), zero, four];
+        let copy_from = "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:";
+        blit(w, 20, copy_from, copy)?;
+        let answer = [("sha256", sum(&[7; 4]))];
+        w.call("m2v.check", 0, 0, &[Value::Object(4)], &answer)
+    });
+    let (report, lines) = play("first-naming-commit", &path);
+    assert_eq!(report.checks.len(), 1, "{lines:?}");
+    let check = &report.checks[0];
+    assert_eq!(Some(check.sha256), check.recorded, "#4: {lines:?}");
+}
+
 #[test]
 fn a_check_of_a_managed_buffer_names_the_copy_it_read() {
     let dir = ScratchDir::new("rt-replay-read-copies").unwrap();
@@ -2408,6 +3513,115 @@ fn a_check_of_a_managed_buffer_names_the_copy_it_read() {
             assert!(header.contains(said), "{header}");
         }
     }
+}
+
+/// `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:
+/// sliceCount:levelCount:` plays as the runtime's region copies of whole surfaces: a 2D array of
+/// two slices and two levels (#3, RGBA8Unorm, 4 by 4, Private), each of its four surfaces written
+/// from its own bytes of #5, copies slices 0 and 1 at levels 0 and 1 into slices 1 and 2 of a
+/// 2D array of three slices (#4); blits of those four surfaces of #4 into #6 read the bytes each
+/// source surface was written, nothing skipped.
+#[test]
+fn a_copy_of_whole_surfaces_plays_as_region_copies() {
+    let dir = ScratchDir::new("rt-replay-surfaces").unwrap();
+    // Slice 0 at levels 0 and 1, then slice 1 at levels 0 and 1: 64, 16, 64 and 16 bytes.
+    let surfaces = [(0, 0, 0), (0, 1, 64), (1, 0, 80), (1, 1, 144)];
+    let bytes: Vec<u8> = (0..160u32).map(|i| (i * 7 + 3) as u8).collect();
+    let path = written(&dir, |w| {
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        w.call("newCommandQueue", 1, 2, &[], &[])?;
+        for (id, slices) in [(3, 2), (4, 3)] {
+            let texture = uints(&[
+                ("textureType", 3),
+                ("pixelFormat", 70),
+                ("width", 4),
+                ("height", 4),
+                ("arrayLength", slices),
+                ("mipmapLevelCount", 2),
+                ("usage", 1),
+                ("storageMode", 2),
+            ]);
+            w.call("newTextureWithDescriptor:", 1, id, &[texture], &[])?;
+        }
+        let made = [
+            Value::Bytes(bytes.clone()),
+            Value::Uint(160),
+            Value::Uint(0),
+        ];
+        w.call("newBufferWithBytes:length:options:", 1, 5, &made, &[])?;
+        w.call(
+            "newBufferWithLength:options:",
+            1,
+            6,
+            &[Value::Uint(160), Value::Uint(0)],
+            &[],
+        )?;
+        w.call("commandBuffer", 2, 7, &[], &[])?;
+        w.call("blitCommandEncoder", 7, 8, &[], &[])?;
+        let extent =
+            |level: u64| uints(&[("width", 4 >> level), ("height", 4 >> level), ("depth", 1)]);
+        let origin = || uints(&[("x", 0), ("y", 0), ("z", 0)]);
+        for (slice, level, offset) in surfaces {
+            let upload = [
+                Value::Object(5),
+                Value::Uint(offset),
+                Value::Uint(16 >> level),
+                Value::Uint(64 >> (2 * level)),
+                extent(level),
+                Value::Object(3),
+                Value::Uint(slice),
+                Value::Uint(level),
+                origin(),
+            ];
+            let selector = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:\
+                            sourceSize:toTexture:destinationSlice:destinationLevel:\
+                            destinationOrigin:";
+            w.call(selector, 8, 0, &upload, &[])?;
+        }
+        // Slices 0 and 1 at levels 0 and 1 of #3 into slices 1 and 2 at levels 0 and 1 of #4.
+        let copy = [
+            Value::Object(3),
+            Value::Uint(0),
+            Value::Uint(0),
+            Value::Object(4),
+            Value::Uint(1),
+            Value::Uint(0),
+            Value::Uint(2),
+            Value::Uint(2),
+        ];
+        let selector = "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:\
+                        destinationLevel:sliceCount:levelCount:";
+        w.call(selector, 8, 0, &copy, &[])?;
+        for (slice, level, offset) in surfaces {
+            let read = [
+                Value::Object(4),
+                Value::Uint(slice + 1),
+                Value::Uint(level),
+                origin(),
+                extent(level),
+                Value::Object(6),
+                Value::Uint(offset),
+                Value::Uint(16 >> level),
+                Value::Uint(64 >> (2 * level)),
+            ];
+            let selector = "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:\
+                            toBuffer:destinationOffset:destinationBytesPerRow:\
+                            destinationBytesPerImage:";
+            w.call(selector, 8, 0, &read, &[])?;
+        }
+        w.call("endEncoding", 8, 0, &[], &[])?;
+        w.call("commit", 7, 0, &[], &[])?;
+        w.call(WAIT_COMPLETED, 7, 0, &[], &[])?;
+        let sum = Value::List(vec![Value::Bytes(Sha256::digest(&bytes).to_vec())]);
+        w.call("m2v.check", 0, 0, &[Value::Object(6)], &[("sha256", sum)])
+    });
+    let (report, _) = play("surfaces", &path);
+    let executed = &report.total.executed;
+    for skipped in ["skipped_blits", "skipped_calls", "skipped_objects"] {
+        assert_eq!(executed[skipped], 0, "{skipped}: {executed:?}");
+    }
+    assert_eq!(report.first_skip, None);
+    assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
 }
 
 #[test]
@@ -3344,6 +4558,266 @@ fn an_index_released_after_a_held_commit_is_kept_back_though_it_names_nothing() 
     kept_back("held-unnamed", &held_placement(&dir, other, Held::Unnamed));
 }
 
+/// The runtime backend's end lines carry the runtime's count of every kind the matrix's gauge
+/// records of a play carry ([`HELD`]), as they stand and once they hold still
+/// (`Backend::settled_live`), and the settled ones the play's own count of each.
+#[test]
+fn the_end_lines_carry_every_kind_the_gauge_records_carry_and_the_settled_ones_the_play_s_own() {
+    let cache = ScratchCache::new().unwrap();
+    let mut backend = NewRuntime::new(rt_device(&cache), gpu::TEST_DEVICE).unwrap();
+    let live = backend.live();
+    let missing: Vec<&str> = (HELD.iter().map(|&(gauge, _)| gauge))
+        .filter(|gauge| !live.contains_key(gauge))
+        .collect();
+    assert!(missing.is_empty(), "gauges the end lines lack: {missing:?}");
+    let settled = backend.settled_live();
+    let missing: Vec<&str> = (HELD.iter().flat_map(|&(gauge, held)| [gauge, held]))
+        .filter(|key| !settled.contains_key(key))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "keys the settled end lines lack: {missing:?}"
+    );
+    backend.end().result().unwrap();
+}
+
+/// The runtime's objects past the play's own hold still while the program makes and releases
+/// objects of every kind the matrix holds against the play's (`HELD`) between frames 100 and 200:
+/// the play's own count takes the textures of the planes' shapes, which hold a plane's surface
+/// textures' texels (one a plane and shape, and one no texture views kept), as the stream's.
+#[test]
+fn the_runtime_s_objects_past_the_play_s_hold_still_while_the_program_makes_and_releases_them() {
+    let dir = ScratchDir::new("rt-replay-excess").unwrap();
+    // RGBA8Unorm, shader read, Shared, `width` by `height`, over plane 0 of #2's pages from their
+    // start, rows `pitch` apart.
+    let surface = |w: &mut StreamWriter<File>, id: u64, width: u64, height: u64, pitch: u64| {
+        let texture = uints(&[
+            ("textureType", 2),
+            ("pixelFormat", 70),
+            ("width", width),
+            ("height", height),
+            ("usage", 1),
+            ("storageMode", 0),
+        ]);
+        let plane = Value::Map(vec![
+            ("plane".into(), Value::Uint(0)),
+            ("offset".into(), Value::Uint(0)),
+            ("bytesPerRow".into(), Value::Uint(pitch)),
+            ("planar".into(), Value::Bool(false)),
+            ("facts".into(), Value::Nil),
+        ]);
+        let made = "newTextureWithDescriptor:iosurface:plane:";
+        w.call(made, 2, id, &[texture, plane], &[])
+    };
+    let presents = |w: &mut StreamWriter<File>, count: usize| {
+        (0..count).try_for_each(|_| w.call("m2v.present", 1, 0, &[Value::Nil], &[]))
+    };
+    let path = written(&dir, |w| {
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        let pages = [Value::Uint(4096), Value::Uint(0)];
+        w.call("newBufferWithLength:options:", 1, 2, &pages, &[])?;
+        surface(w, 3, 1, 1, 4)?;
+        w.call(
+            "newSamplerStateWithDescriptor:",
+            1,
+            4,
+            &[sampler(None)],
+            &[],
+        )?;
+        w.call("newEvent", 1, 5, &[], &[])?;
+        // Private (MTLResourceStorageModePrivate).
+        let private = [Value::Uint(256), Value::Uint(32)];
+        w.call("newBufferWithLength:options:", 1, 6, &private, &[])?;
+        // Frames 0 to 100.
+        presents(w, 101)?;
+        // Two shapes more: another plane (a pitch of 8), and another shape of #3's plane. #3's
+        // shape, no texture viewing it, stays as one of the pages' four kept.
+        surface(w, 7, 2, 1, 8)?;
+        surface(w, 8, 1, 2, 4)?;
+        w.call(
+            "newSamplerStateWithDescriptor:",
+            1,
+            9,
+            &[sampler(None)],
+            &[],
+        )?;
+        w.call("newSharedEvent", 1, 10, &[], &[])?;
+        let shared = [Value::Uint(256), Value::Uint(0)];
+        w.call("newBufferWithLength:options:", 1, 11, &shared, &[])?;
+        w.call("release", 6, 0, &[], &[])?;
+        w.call("release", 3, 0, &[], &[])?;
+        // Frames 101 to 200.
+        presents(w, 100)
+    });
+    let (report, _) = play("excess", &path);
+    let records = gauge_records(&path, &report);
+    let value = |at: &str| {
+        let record = records.iter().find(|record| record.contains(at));
+        let record = record.unwrap_or_else(|| panic!("no {at} in {records:?}"));
+        record.rsplit(' ').next().unwrap().to_owned()
+    };
+    let end = |frame: usize, key: &str| report.ends[frame].live.get(key).copied();
+    // #3 and its shape at 100; #7, #8 and the three shapes at 200.
+    assert_eq!(
+        end(100, "textures_held"),
+        Some(2),
+        "{:?}",
+        report.ends[100].live
+    );
+    assert_eq!(
+        end(200, "textures_held"),
+        Some(5),
+        "{:?}",
+        report.ends[200].live
+    );
+    for &(gauge, _) in &HELD {
+        let (before, after) = (
+            format!("/{gauge}_excess@100 "),
+            format!("/{gauge}_excess@200 "),
+        );
+        assert_eq!(value(&before), value(&after), "{gauge}: {records:?}");
+    }
+}
+
+/// The play's own count of textures takes the planes of its video surfaces and of its exported
+/// surfaces, a plane's object that outlives its surface among them, and its count of buffers the
+/// buffer of each such surface in the copy form, which its planes are textures over: between
+/// frames 100 and 200 the program makes a second video surface, releases its exported surface
+/// (a dma-buf's) and its plane 1 while it keeps plane 0's object, and makes another exported
+/// surface (an opaque fd's), and the runtime's textures and buffers past the play's own hold
+/// still. Where the device makes every surface, the play holds 6 textures at frame 100 (a video
+/// surface's two planes and the stream's two textures over them, and the exported surface's two
+/// planes) and 11 at frame 200 (two video surfaces' eight, plane 0's object, and the second
+/// exported surface's two). A dma-buf, the video surfaces' handle, is a Unix host's.
+#[cfg(unix)]
+#[test]
+fn the_play_s_own_textures_take_its_video_and_exported_surface_planes() {
+    use crate::replay::VideoHandle;
+    let dir = ScratchDir::new("rt-replay-excess-planes").unwrap();
+    // Pages #`pages` of a 64 by 64 two-plane 4:2:0 picture, with a texture over each plane,
+    // #`pages + 1` and #`pages + 2`.
+    let video = |w: &mut StreamWriter<File>, pages: u64| -> std::io::Result<()> {
+        let made = [Value::Uint(6144), Value::Uint(32), Value::Nil];
+        w.call(
+            "m2v.newDmaBufBufferOfLengthPaddingUnobserved",
+            1,
+            pages,
+            &made,
+            &[],
+        )?;
+        let facts = Value::Map(vec![
+            (
+                "pixelFormat".into(),
+                Value::Uint(u64::from(u32::from_be_bytes(*b"420v"))),
+            ),
+            ("planeCount".into(), Value::Uint(2)),
+            ("width".into(), Value::Uint(64)),
+            ("height".into(), Value::Uint(64)),
+            ("chromaOffset".into(), Value::Uint(4096)),
+            ("chromaBytesPerRow".into(), Value::Uint(64)),
+            ("ycbcrMatrix".into(), Value::Nil),
+        ]);
+        for (at, format, side, offset) in [(0, 10, 64, 0), (1, 30, 32, 4096)] {
+            // Private, shader read and write.
+            let texture = uints(&[
+                ("textureType", 2),
+                ("pixelFormat", format),
+                ("width", side),
+                ("height", side),
+                ("usage", 3),
+                ("storageMode", 2),
+            ]);
+            let plane = Value::Map(vec![
+                ("plane".into(), Value::Uint(at)),
+                ("offset".into(), Value::Uint(offset)),
+                ("bytesPerRow".into(), Value::Uint(64)),
+                ("planar".into(), Value::Bool(true)),
+                ("facts".into(), facts.clone()),
+            ]);
+            let surface = "newTextureWithDescriptor:iosurface:plane:";
+            w.call(surface, pages, pages + 1 + at, &[texture, plane], &[])?;
+        }
+        Ok(())
+    };
+    // Exported surface #`surface` of `handle`, R8Unorm and RG8Unorm planes of shader read, with an
+    // object of each plane, #`surface + 1` and #`surface + 2`; a dma-buf's at the pitch and start
+    // multiples a video surface's are.
+    let exported =
+        |w: &mut StreamWriter<File>, surface: u64, handle: VideoHandle| -> std::io::Result<()> {
+            let planes = [(10, 64), (30, 32)].map(|(format, side)| {
+                uints(&[
+                    ("pixelFormat", format),
+                    ("width", side),
+                    ("height", side),
+                    ("usage", 1),
+                    ("rowsBelow", 0),
+                ])
+            });
+            let (pitch, start) = match handle {
+                VideoHandle::DmaBuf => (256, 256),
+                _ => (4, 1),
+            };
+            let spec = [
+                Value::Str(handle.record_name().into()),
+                Value::Uint(pitch),
+                Value::Uint(start),
+                Value::List(Vec::from(planes)),
+            ];
+            w.call("m2v.newExportedSurface", 1, surface, &spec, &[])?;
+            for plane in 0..2 {
+                let at = [Value::Uint(plane)];
+                w.call("m2v.surfacePlane", surface, surface + 1 + plane, &at, &[])?;
+            }
+            Ok(())
+        };
+    let presents = |w: &mut StreamWriter<File>, count: usize| {
+        (0..count).try_for_each(|_| w.call("m2v.present", 1, 0, &[Value::Nil], &[]))
+    };
+    let path = written(&dir, |w| {
+        w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
+        video(w, 2)?;
+        exported(w, 10, VideoHandle::DmaBuf)?;
+        // Frames 0 to 100.
+        presents(w, 101)?;
+        video(w, 20)?;
+        w.call("release", 12, 0, &[], &[])?;
+        w.call("release", 10, 0, &[], &[])?;
+        exported(w, 30, VideoHandle::OpaqueFd)?;
+        // Frames 101 to 200.
+        presents(w, 100)
+    });
+    let (report, lines) = play("excess-planes", &path);
+    let executed = &report.total.executed;
+    let videos = executed["video_surfaces_in_place"] + executed["video_surfaces_copied"];
+    let surfaces = executed["exported_surfaces_in_place"] + executed["exported_surfaces_copied"];
+    assert_eq!(videos, 2, "{lines:?}");
+    eprintln!(
+        "REPLAY excess-planes video surfaces {videos} ({} copied), exported surfaces {surfaces} \
+         ({} copied), refused {}",
+        executed["video_surfaces_copied"],
+        executed["exported_surfaces_copied"],
+        executed["exported_surfaces_refused"]
+    );
+    let records = gauge_records(&path, &report);
+    let value = |at: &str| {
+        let record = records.iter().find(|record| record.contains(at));
+        let record = record.unwrap_or_else(|| panic!("no {at} in {records:?}"));
+        record.rsplit(' ').next().unwrap().to_owned()
+    };
+    if surfaces == 2 {
+        let end = |frame: usize| report.ends[frame].live.get("textures_held").copied();
+        assert_eq!(end(100), Some(6), "{:?}", report.ends[100].live);
+        assert_eq!(end(200), Some(11), "{:?}", report.ends[200].live);
+    }
+    for &(gauge, _) in &HELD {
+        let (before, after) = (
+            format!("/{gauge}_excess@100 "),
+            format!("/{gauge}_excess@200 "),
+        );
+        assert_eq!(value(&before), value(&after), "{gauge}: {records:?}");
+    }
+}
+
 /// A play that ends with a command buffer held on an event no record signals still ends its
 /// device: once it dropped, every gauge reads zero, and each goes out as the matrix's line,
 /// `M2V-MATRIX gauge KEY@drop 0`.
@@ -3413,11 +4887,11 @@ fn a_command_buffer_naming_an_object_after_a_later_one_took_its_index_owes_it_no
 }
 
 #[test]
-fn a_linear_texture_over_a_buffer_plays_where_2d_and_is_refused_as_an_array() {
+fn a_linear_texture_over_a_buffer_plays_where_2d_and_as_a_substitute_where_an_array() {
     let dir = ScratchDir::new("rt-replay-linear").unwrap();
     // An RGBA8Unorm 4 by 4 texture of `fields`, shader-read, over Shared buffer #2's first 1 KiB,
-    // 256 bytes a row.
-    let linear = |fields: &[(&str, u64)]| {
+    // 256 bytes a row; the recording's run answered #4, or nil where `result` is 0.
+    let linear = |fields: &[(&str, u64)], result| {
         written(&dir, |w| {
             w.call("MTLCreateSystemDefaultDevice", 0, 1, &[], &[])?;
             let made = [Value::Uint(4096), Value::Uint(0)];
@@ -3434,31 +4908,37 @@ fn a_linear_texture_over_a_buffer_plays_where_2d_and_is_refused_as_an_array() {
                 Value::Object(3),
                 Value::Uint(0),
                 Value::Uint(256),
-                Value::Uint(0),
+                Value::Uint(1024),
             ];
             let selector = "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:";
-            w.call(selector, 2, 4, &at, &[])
+            w.call(selector, 2, result, &at, &[])
         })
     };
-    let (report, _) = play("linear", &linear(&[("textureType", 2)]));
-    let executed = &report.total.executed;
-    assert_eq!(executed["skipped_objects"], 0, "{executed:?}");
-    let array = linear(&[("textureType", 3), ("arrayLength", 2)]);
-    let cache = ScratchCache::new().unwrap();
-    let mut backend = NewRuntime::new(rt_device(&cache), gpu::TEST_DEVICE).unwrap();
-    let mut reader = StreamReader::open(&[array], None).unwrap();
-    let (_, ended) = Player::new(&mut backend).play(&mut reader);
-    match ended {
-        Err(PlayError::Refused { why, .. }) => {
-            assert_eq!(why, "a linear texture of a type other than 2D");
-        }
-        other => panic!("a linear 2D array's refusal: {other:?}"),
-    }
+    let counts = |fields: &[(&str, u64)], result| {
+        let (report, _) = play("linear", &linear(fields, result));
+        let executed = &report.total.executed;
+        let counted = |key: &str| executed.get(key).copied().unwrap_or(0);
+        let keys = [
+            "skipped_objects",
+            "substituted_gap_textures",
+            "textures_refused_as_recorded",
+        ];
+        keys.map(counted)
+    };
+    assert_eq!(counts(&[("textureType", 2)], 4), [0, 0, 0]);
+    // A 2D array over a buffer is the runtime's typed gap, as it is of
+    // `newTextureWithDescriptor:offset:bytesPerRow:`: an ordinary texture in its place, or
+    // nothing where the recording's run refused it.
+    let array = [("textureType", 3), ("arrayLength", 2)];
+    assert_eq!(counts(&array, 4), [0, 1, 0]);
+    assert_eq!(counts(&array, 0), [0, 0, 1]);
 }
 
-/// A bytes-form no-copy buffer is an import: a texture over it is the runtime's counted copy,
-/// which a blit of the texture reads the stream's bytes through, and the imports end with the
-/// device. A descriptor-form one is a pool buffer with no import: recorded inside a block's
+/// A bytes-form no-copy buffer is an import: a texture over it, which a blit of the texture reads
+/// the stream's bytes through, is in place in the import's memory where the device takes it
+/// there, its bytes saved and written back once around its move home, and else an image of its
+/// own that the runtime copies them into at use; the imports end with the device. A
+/// descriptor-form one is a pool buffer with no import: recorded inside a block's
 /// recorded range, a buffer of that block, which reads the bytes written into the block there;
 /// outside every block, a place of its own, a texture over which reads the stream's bytes and is
 /// no copy on the imported side. The gap line counts, of those outside, the pinned ones with no
@@ -3642,15 +5122,109 @@ fn a_bytes_form_no_copy_buffer_is_an_import_and_a_descriptor_form_one_a_pool_buf
                as pool buffers, count unknown: at most 1, those outside every block with a \
                pinnedGpuAddress and no zeroFrom (4096 bytes in all)";
     assert!(lines.iter().any(|line| line == gap), "{lines:?}");
-    // The texture over the import is held in an image of its own; the one over #4 is in place
-    // where the device's linear image takes it, and else the runtime's copy of a pool buffer's.
-    let over = "textures over buffers 2: ";
-    assert!(lines.iter().any(|line| line.starts_with(over)), "{lines:?}");
-    // The import's texture's bytes into its image of its own, once, on the imported side; #4's,
-    // if copied, on the pool side.
+    // Each texture's form, as the run reports it, and the copies that form makes. #6 is the one
+    // texture over an imported block, so the device's count of textures in place over an import
+    // is its form; the line's count of those in place, less #6, is #13's.
     let executed = &report.total.executed;
-    assert_eq!(executed["over_copies_imported"], 1, "{executed:?}");
-    assert_eq!(executed["over_copy_bytes_imported"], 64, "{executed:?}");
+    let over = "textures over buffers 2: ";
+    let made = (lines.iter())
+        .find_map(|line| line.strip_prefix(over))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    let in_place: u64 = (made.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{made}"));
+    let import_in_place = executed["textures_in_place_over_imports"];
+    assert!(import_in_place <= in_place.min(1), "{made}: {executed:?}");
+    let pool_in_place = in_place - import_in_place;
+    // A texture in an image of its own takes one copy, at the blit's use: over the import for
+    // the cause host memory has, no linear image there (a discrete or virtual device, or an
+    // external image query that declines the image), or for a cause the device's linear image
+    // declines it for, as over #4 (another row pitch than 256, a start off its alignment, a
+    // format or usage its linear tiling lacks, memory it cannot bind).
+    const DECLINES: [&str; 12] = [
+        "over_copies_pitch",
+        "over_copies_alignment",
+        "over_copies_linear",
+        "over_copies_linear_features",
+        "over_copies_view_storage",
+        "over_copies_render_reach",
+        "over_copies_image_memory",
+        "over_copies_spilled",
+        "over_copies_dedicated",
+        "over_copies_surface",
+        "over_copies_dma_buf",
+        "over_copies_dma_bufs",
+    ];
+    let host_memory = executed["over_copies_host_memory"];
+    let declined: Vec<(&str, u64)> = (DECLINES.iter())
+        .map(|&cause| (&cause["over_copies_".len()..], executed[cause]))
+        .filter(|&(_, copies)| copies > 0)
+        .collect();
+    let declines: u64 = declined.iter().map(|&(_, copies)| copies).sum();
+    // Where two textures are declined for two causes, the counts do not say whose is whose.
+    let declined = (declined.iter())
+        .map(|&(cause, _)| cause)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let (imported, imported_bytes) = (
+        executed["over_copies_imported"],
+        executed["over_copy_bytes_imported"],
+    );
+    let restores = executed["over_copies_host_memory_restore"];
+    let restored = executed["over_copy_bytes_host_memory_restore"];
+    eprintln!(
+        "REPLAY no-copy forms: {made}; in place over an import {import_in_place}; over copies \
+         {} imported {imported} ({imported_bytes} bytes), restore {restores} ({restored} bytes), \
+         at use host_memory {host_memory}, declined {declines} ({declined})",
+        executed["over_copies"]
+    );
+    assert_eq!(
+        host_memory + declines,
+        2 - in_place,
+        "a copy at use for each texture in an image of its own: {made}: {executed:?}"
+    );
+    // #6 in place: on an integrated or CPU device whose external image query takes a linear
+    // image for host memory, two copies on the imported side, the restore pair, each of the
+    // bytes under the image (its rows, 3 times 256 and 16 bytes at least), and none at use.
+    // Else its 64 bytes once, at use, on the imported side.
+    let import_form = if import_in_place == 1 {
+        assert_eq!((imported, restores), (2, 2), "{executed:?}");
+        assert_eq!(imported_bytes, restored, "{executed:?}");
+        assert!(
+            restored.is_multiple_of(2) && restored / 2 >= 3 * 256 + 16,
+            "{executed:?}"
+        );
+        format!(
+            "in place, its bytes saved and written back around its move home, 2 copies, \
+             {restored} bytes in all, none at use"
+        )
+    } else {
+        assert_eq!(
+            (imported, imported_bytes, restores),
+            (1, 64, 0),
+            "{executed:?}"
+        );
+        assert!(host_memory == 1 || declines > 0, "{executed:?}");
+        let cause: &str = if host_memory == 1 {
+            "host_memory"
+        } else {
+            &declined
+        };
+        format!("in an image of its own, 1 copy of 64 bytes at use, cause {cause}")
+    };
+    // #13 in place: no copy. Else its 64 bytes once, at use, on the pool side.
+    let pool = executed["over_copies"] - imported;
+    let pool_bytes = executed["over_copy_bytes"] - imported_bytes;
+    let pool_form = if pool_in_place == 1 {
+        assert_eq!((pool, pool_bytes), (0, 0), "{executed:?}");
+        "in place, no copy".to_string()
+    } else {
+        assert_eq!((pool, pool_bytes), (1, 64), "{executed:?}");
+        assert!(declines > 0, "{executed:?}");
+        format!("in an image of its own, 1 copy of 64 bytes at use, cause {declined}")
+    };
+    eprintln!("REPLAY no-copy texture #6 over the import: {import_form}");
+    eprintln!("REPLAY no-copy texture #13 over pool buffer #4: {pool_form}");
     let ended = backend.end();
     ended.result().unwrap();
     assert!(ended.gauges.contains(&("imports", 0)), "{:?}", ended.gauges);
@@ -4073,8 +5647,8 @@ fn a_two_copy_stream_s_managed_buffers_start_from_the_bytes_they_were_made_with(
 }
 
 /// A buffer made as a video surface's pages plays through the surface call: one surface for its
-/// two textures over its planes, each picture landed the surface's acquire, and the surface, in
-/// place or copied, waited for once at its ready point, as the consumer waits before the other
+/// two textures over its planes, each picture landed marked by the surface's
+/// `external_writes_done`, and the surface, in place or copied, waited for once at its ready point, as the consumer waits before the other
 /// API's first write into it. A dma-buf is a Unix host's handle.
 #[cfg(unix)]
 #[test]
@@ -4132,7 +5706,7 @@ fn a_video_surface_is_waited_for_at_its_ready_point_once() {
     let in_place = executed["video_surfaces_in_place"];
     assert_eq!(in_place + executed["video_surfaces_copied"], 1, "{lines:?}");
     assert_eq!(executed["video_surface_textures"], 2, "{executed:?}");
-    assert_eq!(executed["video_surface_acquires"], 2, "{executed:?}");
+    assert_eq!(executed["video_surface_writes_done"], 2, "{executed:?}");
     // The wait counts in both forms: in place it waits for the planes' making, in the copy form
     // for its block's (`Surface::wait_until_ready`).
     assert_eq!(executed["surface_waits"], 1, "{executed:?}");

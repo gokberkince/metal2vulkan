@@ -1933,7 +1933,7 @@ fn read_mesh_descriptor(
     let mesh: Option<Retained<ProtocolObject<dyn MTLFunction>>> = descriptor.meshFunction();
     let fragment: Option<Retained<ProtocolObject<dyn MTLFunction>>> = descriptor.fragmentFunction();
     MeshDescriptorFacts {
-        label: descriptor.label().map(|label| label.to_string()),
+        label: Ok(descriptor.label().map(|label| label.to_string())),
         object_function: object.map(|held| held.name().to_string()),
         mesh_function: mesh.map(|held| held.name().to_string()),
         fragment_function: fragment.map(|held| held.name().to_string()),
@@ -1945,7 +1945,7 @@ fn read_mesh_descriptor(
         depth_attachment_pixel_format: descriptor.depthAttachmentPixelFormat().0 as u32,
         stencil_attachment_pixel_format: descriptor.stencilAttachmentPixelFormat().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
-        binary_archives: archives.map_or(0, |held| held.len() as u64),
+        binary_archives: Ok(archives.map_or(0, |held| held.len() as u64)),
         limits: read_mesh_limits(descriptor),
         supplied: supplied.then(|| read_mesh_supplied(descriptor)),
     }
@@ -2049,6 +2049,33 @@ fn linked_counts(linked: &Retained<MTLLinkedFunctions>) -> LinkedCounts {
         binary_functions: binary.map_or(0, |held| held.len() as u64),
         groups: groups.map_or(0, |held| held.len() as u64),
     }
+}
+
+/// Every tessellation field of `state` on `descriptor`.
+fn set_tessellation(
+    descriptor: &MTLRenderPipelineDescriptor,
+    state: &crate::render::TessellationState,
+) {
+    // SAFETY: each value is an enumerator of the SDK's own table or, for the factor, a count the
+    // case keeps inside `MTLDevice`'s documented 1..=64, and the descriptor is the caller's own.
+    // The three setters `objc2` marks unsafe take a raw `NSUInteger`.
+    unsafe {
+        descriptor.setMaxTessellationFactor(state.max_factor as usize);
+        descriptor.setTessellationPartitionMode(MTLTessellationPartitionMode(
+            state.partition.as_raw() as usize,
+        ));
+        descriptor.setTessellationControlPointIndexType(MTLTessellationControlPointIndexType(
+            state.control_point_index_type.as_raw() as usize,
+        ));
+    }
+    descriptor.setTessellationFactorFormat(MTLTessellationFactorFormat(
+        state.factor_format.as_raw() as usize,
+    ));
+    descriptor.setTessellationFactorStepFunction(MTLTessellationFactorStepFunction(
+        state.factor_step.as_raw() as usize,
+    ));
+    descriptor.setTessellationOutputWindingOrder(MTLWinding(state.winding.as_raw() as usize));
+    descriptor.setTessellationFactorScaleEnabled(state.factor_scale_enabled);
 }
 
 /// Metal's vertex descriptor for `layout`. The case's enumerations are Metal's own, so each one
@@ -3866,7 +3893,7 @@ impl Side for MetalSide {
                 state.requiredThreadsPerObjectThreadgroup(),
             ),
             required_threads_per_mesh_threadgroup: axes(state.requiredThreadsPerMeshThreadgroup()),
-            max_total_threads_per_threadgroup: state.maxTotalThreadsPerThreadgroup() as u64,
+            max_total_threads_per_threadgroup: Ok(state.maxTotalThreadsPerThreadgroup() as u64),
         }))
     }
 
@@ -4603,6 +4630,15 @@ impl Side for MetalSide {
                 descriptor.setFragmentFunction(fragment);
                 descriptor.setRasterizationEnabled(fragment.is_some());
                 descriptor.setSupportIndirectCommandBuffers(fragment.is_some());
+                // The commands' state takes the run's vertex descriptor and tessellation state.
+                if fragment.is_some() {
+                    if let Some(state) = &run.tessellation {
+                        set_tessellation(&descriptor, state);
+                    }
+                    if let Some(layout) = &run.vertex_layout {
+                        descriptor.setVertexDescriptor(Some(&vertex_descriptor(layout)));
+                    }
+                }
                 // SAFETY: attachment 0 is inside the eight every Metal pipeline descriptor holds.
                 let attachment =
                     unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
@@ -4631,7 +4667,9 @@ impl Side for MetalSide {
             }
         };
         let descriptor = MTLIndirectCommandBufferDescriptor::new();
-        descriptor.setCommandTypes(MTLIndirectCommandType::DrawIndexed);
+        descriptor.setCommandTypes(MTLIndirectCommandType::from_bits_retain(
+            run.command_types.as_raw() as usize,
+        ));
         descriptor.setInheritPipelineState(true);
         descriptor.setInheritBuffers(false);
         descriptor.setMaxVertexBufferBindCount(run.bind_counts[0] as usize);
@@ -8567,29 +8605,7 @@ impl MetalSide {
         // tessellation state leaves Metal's own defaults alone, which is what every other family's
         // pipeline has always been made with.
         if let Some(state) = &spec.tessellation {
-            // SAFETY: each value is an enumerator of the SDK's own table or, for the factor, a
-            // count the case keeps inside `MTLDevice`'s documented 1..=64, and the descriptor is
-            // this call's own. The three setters `objc2` marks unsafe take a raw `NSUInteger`.
-            unsafe {
-                descriptor.setMaxTessellationFactor(state.max_factor as usize);
-                descriptor.setTessellationPartitionMode(MTLTessellationPartitionMode(
-                    state.partition.as_raw() as usize,
-                ));
-                descriptor.setTessellationControlPointIndexType(
-                    MTLTessellationControlPointIndexType(
-                        state.control_point_index_type.as_raw() as usize
-                    ),
-                );
-            }
-            descriptor.setTessellationFactorFormat(MTLTessellationFactorFormat(
-                state.factor_format.as_raw() as usize,
-            ));
-            descriptor.setTessellationFactorStepFunction(MTLTessellationFactorStepFunction(
-                state.factor_step.as_raw() as usize,
-            ));
-            descriptor
-                .setTessellationOutputWindingOrder(MTLWinding(state.winding.as_raw() as usize));
-            descriptor.setTessellationFactorScaleEnabled(state.factor_scale_enabled);
+            set_tessellation(&descriptor, state);
         }
         if let Some(layout) = &spec.vertex_layout {
             descriptor.setVertexDescriptor(Some(&vertex_descriptor(layout)));
@@ -10791,6 +10807,9 @@ impl MetalSide {
                             size(*threads),
                         );
                 }
+            }
+            ComputeStep::DispatchThreads { grid, threads } => {
+                encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*threads));
             }
         }
         Ok(())

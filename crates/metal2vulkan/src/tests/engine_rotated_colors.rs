@@ -21,7 +21,7 @@
 
 use crate::budget::Budget;
 use crate::device::requirements::{VkFeature, VkLimit};
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::{Attachment, Capability, Error, Feature, Needs};
 use crate::library::Library;
 use crate::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat, VertexFormat};
@@ -35,7 +35,7 @@ use crate::pipeline::{
 };
 use crate::vk;
 
-/// Every committed profile as a device under the resident-table domains, by stem.
+/// Every committed profile as a device from `Device::from_queries`, by stem.
 fn devices() -> Vec<(String, Device)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles");
@@ -51,8 +51,7 @@ fn devices() -> Vec<(String, Device)> {
             .unwrap_or_default();
         let text = std::fs::read_to_string(&path).expect("read profile");
         let desc = DeviceDescription::from_khronos_json(&text, None).expect("profile parses");
-        let dev =
-            Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device derives");
+        let dev = Device::from_queries(desc).expect("device derives");
         out.push((stem, dev));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -316,6 +315,8 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
         d.alpha_to_coverage = true;
         match dev.compile_render_pipeline(&d, &Budget::standard()) {
             Err(Error::Unsupported(u)) => {
+                // The refusal names the attachment's pixel format.
+                assert_eq!(u.attachment_format, Some(PixelFormat::ARGB8Unorm), "{stem}");
                 assert_eq!(
                     (u.feature, u.needs),
                     (Feature::Format, Needs::NotImplemented)

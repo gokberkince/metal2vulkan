@@ -12,9 +12,9 @@
 //! [`DispatchPlan::keys`]): link gives a key one id over the pipeline, and a mesh render pipeline's
 //! object and mesh threadgroups take separate sizes.
 //!
-//! **Deep threadgroups.** A kernel of the `Spec` form declares `SpecKey::DeepThreadgroup` ([`DispatchPlan::deep`]), under
-//! which its `WorkgroupSize` is `(sn, 1, 1)`, `sn = sx·sy·sz`, and its position in the threadgroup
-//! `LocalInvocationIndex`
+//! **Deep threadgroups.** A kernel of the `Spec` form declares `SpecKey::DeepThreadgroup`
+//! ([`DispatchPlan::deep`]), under which its `WorkgroupSize` is `(sn, 1, 1)`, `sn = sx·sy·sz`, and
+//! its position in the threadgroup `LocalInvocationIndex`
 //! unflattened over `(sx, sy, sz)`: Metal allows 1024 threads along `z`, where a device's
 //! `maxComputeWorkGroupSize[2]` may hold 64, and a threadgroup of at most 1024 threads in one row
 //! fits every device the profile serves. The linear index keeps its value, `x` fastest either
@@ -76,23 +76,34 @@
 //! `thread_position_in_grid = (base + WorkgroupId) · L + position in threadgroup` (an edge axis
 //! has one group), and `threadgroups_per_grid = ⌈threads_per_grid / L⌉`. Both forms are
 //! evaluated and selected by the specialization constant; the packing never yields a zero divisor,
-//! so the unselected form is always defined. An unfolded object function's single-region
-//! `threadgroups_per_grid` is `⌈threads_per_grid / L⌉` too, of `NumWorkgroups · L` wrapped at 2^32
-//! as Metal's object grid is (measured: an indirect draw runs every threadgroup and reports the
-//! grid its wrapped threads fill); it is `NumWorkgroups` wherever no axis wraps.
+//! so the unselected form is always defined.
 //!
-//! Under the identity domains ([`DispatchPlan::identity`]) every dispatch states its region,
-//! and the region's grid selects the grid builtins' form: a dispatch the host knows
-//! (`dispatchThreads`, `dispatchThreadgroups`, and each piece of a split of either) states Metal's
-//! `threads_per_grid` in `region[1].xyz`, so the pieces of a split read Metal's whole grid; an
-//! indirect dispatch states `region[1].xyz = 0` and takes the single-region form, its grid
-//! `NumWorkgroups · L`, which needs its workgroup size to be Metal's threadgroup size. So one
-//! pipeline runs every dispatch of a threadgroup size. The base is `region[0].xyz` on every
-//! dispatch (0 for one that is not split and for an indirect one), and `MultiRegion` says only
-//! whether `L` is the region's nominal size (1, a region whose threadgroup size is not its
+//! Every dispatch states its region, and the region's grid selects the grid builtins' form: a
+//! dispatch the host knows (`dispatchThreads`, `dispatchThreadgroups`, and each piece of a split of
+//! either) states Metal's `threads_per_grid` in `region[1].xyz`, so the pieces of a split read
+//! Metal's whole grid; an indirect dispatch states `region[1].xyz = 0` and takes the single-region
+//! form, its grid `NumWorkgroups · L`, which needs its workgroup size to be Metal's threadgroup
+//! size. So one pipeline runs every dispatch of a threadgroup size. The base is `region[0].xyz` on
+//! every dispatch (0 for one that is not split and for an indirect one), and `MultiRegion` says
+//! only whether `L` is the region's nominal size (1, a region whose threadgroup size is not its
 //! pipeline's, as the binder's edge regions are) or the pipeline's `(sx, sy, sz)` (0, the
 //! default): a dispatch at its pipeline's size computes its positions from that size and the base
 //! alone, and the driver folds the region's decode away when it specializes.
+//!
+//! **Threadgroups at the stated maximum** ([`DispatchPlan::at_max`]). An object or mesh function
+//! runs every draw of its pipeline on one `VkPipeline`, made at the pipeline's creation: its
+//! workgroup is the pipeline's stated maximum `(sx, sy, sz)` (a flat `M` threads), and Metal's
+//! threadgroup of each draw, `L` threads per axis whose product is at most `M` (Metal holds a draw to the
+//! pipeline's maximum), is the region's nominal size, whatever `MultiRegion` says. The threads a
+//! threadgroup runs are `L`, or a partial object threadgroup's (below); `threads_per_threadgroup`,
+//! the simdgroup and quadgroup counts and the position in the threadgroup (`lin` unflattened over
+//! them) answer them, and the grid builtins take `L` where a kernel takes `(sx, sy, sz)`. An
+//! invocation whose `lin` is at or past their product is not one of Metal's threads: it returns
+//! before the body, or walks the body predicated where the body holds a workgroup barrier, as a
+//! partial threadgroup's do. An object or mesh entry's wrapper (`lower::mesh`) still runs on every
+//! invocation, so its barriers and its `OpEmitMeshTasksEXT` or `OpSetMeshOutputsEXT` stay in the
+//! workgroup's uniform control flow. A mesh function's region states no grid and no flag: Metal
+//! rounds a mesh grid down to whole threadgroups, so a mesh threadgroup is never partial.
 //!
 //! **Partial object threadgroups** ([`DispatchPlan::partial_groups`]). Metal's `drawMeshThreads`
 //! with an object function launches the object threadgroups its threads fill, rounded up, the
@@ -130,7 +141,8 @@
 //! **Grid tiles** ([`DispatchPlan::grid_edge`], `RuntimeFact::GridTiles`). A kernel that does not
 //! observe its threadgroup partition reads only `thread_position_in_grid` and `threads_per_grid`,
 //! so neither Metal's threadgroups nor their partial edges reach it: only the set of positions
-//! does. Under the identity domains its partial-threadgroups variant runs its grid in tiles. Under `MultiRegion` 1 its workgroup of
+//! does. Its partial-threadgroups variant runs its grid in tiles. Under `MultiRegion` 1 its
+//! workgroup of
 //! [`GRID_TILE_THREADS`] is one tile, whose power-of-two sides the region's nominal size gives
 //! ([`grid_tile`] picks them from the grid's extents): the invocation's position is the tile's
 //! origin `(base + WorkgroupId) << s` plus `LocalInvocationIndex` masked and shifted by the sides,
@@ -170,7 +182,12 @@
 //! / (sx, sy, sz)` `x` fastest, in 64 bits ([`KernelDecl::folded`]); a workgroup past the last
 //! returns before the body as a whole ([`emit_entry`]). Its threadgroup and thread positions in the
 //! grid come from that count; its other grid builtins read the region record at
-//! `ReplayRegionAddress` (base 0, `MultiRegion` 1).
+//! `ReplayRegionAddress` (base 0, `MultiRegion` 1). An object function, always folded
+//! ([`DispatchPlan::draw_pieces`]), reads its draw's group counts at `GroupCountsAddress` (Metal's
+//! `MTLDispatchThreadgroupsIndirectArguments`) and the rest of its region from its own
+//! `DispatchRegion` (`access::object_region`): its threadgroups per grid are the counts, and its
+//! threads per grid the counts times `L`, wrapping as Metal's do, or the region's grid where its
+//! draw states one (a draw of threads). So the counts need nothing beside them.
 //!
 //! **Facts.** Every kernel depends on `ThreadsPerThreadgroup` and `LocalSizeLimits`, and on
 //! `IndirectGroupCount` (any kernel may be dispatched indirectly, and the planner clamps
@@ -454,21 +471,6 @@ pub struct PlannedParam {
     pub projection: Projection,
 }
 
-/// How a kernel that reads a grid builtin tells a region of a dispatch the host knows
-/// (`dispatchThreads`, `dispatchThreadgroups`, or a split of either, whose region the
-/// `DispatchRegion` push field states) from a whole dispatch whose grid the GPU holds (an
-/// indirect one, whose grid is `NumWorkgroups · L`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegionSelect {
-    /// The `MultiRegion` specialization constant.
-    Spec(ConstId),
-    /// Under the identity domains, the region's grid: `region[1].xyz` is Metal's
-    /// `threads_per_grid` for every dispatch the host knows, and all 0 for an indirect one, so one
-    /// pipeline runs both. The base is the region's on every dispatch, and the `MultiRegion`
-    /// constant says only whether `L` is the region's nominal size.
-    Sized(ConstId),
-}
-
 /// How a kernel's Vulkan workgroup size is expressed.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,38 +514,34 @@ pub struct DispatchPlan {
     /// threadgroups, so its threadgroup's number adds `DrawIndex · nx · ny · nz`
     /// ([`KernelDecl::folded`]).
     pub draw_pieces: bool,
-    /// An unfolded object function: its single-region `threadgroups_per_grid` is Metal's object
-    /// grid's, the threadgroups its threads per grid fill once each axis wraps at 2^32
-    /// (`bind::metal_object_grid`, measured): `⌈(NumWorkgroups · L mod 2^32) / L⌉`, which is
-    /// `NumWorkgroups` unless an axis's threads wrap, as an indirect draw's may (Metal runs every
-    /// threadgroup of it and reports the wrapped grid).
-    pub object_grid: bool,
     /// An object function, or a kernel under `LoweringInputs::partial_threadgroups`
     /// (`lower::mesh::plan_partial_groups`): where its region says so ([`NONUNIFORM`]), its
     /// threadgroup runs only the threads Metal's partial threadgroup has (the module docs). It
     /// declares `MultiRegion` and reads the region whatever builtins it reads.
     pub partial_groups: bool,
-    /// Of `partial_groups`, a kernel that does not observe its threadgroup partition, under the
-    /// identity domains: under `MultiRegion` 1 its
+    /// Of `partial_groups`, a kernel that does not observe its threadgroup partition: under
+    /// `MultiRegion` 1 its
     /// workgroup is one tile of the grid whose power-of-two sides the region's nominal size gives
     /// ([`grid_tile`]), and an invocation past the region's grid returns before the body, whatever
     /// the region's flags; under `MultiRegion` 0 it runs at its pipeline's size (the module docs'
     /// grid tiles).
     pub grid_edge: bool,
-    /// Under the identity domains a kernel tells a region from an indirect dispatch by the
-    /// region's grid, and reads its base and `L` as [`RegionSelect::Sized`] says.
-    pub identity: bool,
     /// The subgroup size the pipeline pins in a flattened tier
     /// (`SubgroupRequirement::size`): `lin` multiplies the subgroup index by it as a constant and
     /// never reads `SubgroupSize`. `None` outside the flattened tiers and where the stage pins no
     /// size, where `lin` reads the builtin.
     pub pinned_subgroup_size: Option<u32>,
-    /// A kernel of the [`LocalSizeForm::Spec`] form without compute derivatives (whose quads are two-dimensional): it declares
-    /// `SpecKey::DeepThreadgroup`, under which its threadgroup runs as one row (the module docs).
+    /// A kernel of the [`LocalSizeForm::Spec`] form without compute derivatives (whose quads are
+    /// two-dimensional): it declares `SpecKey::DeepThreadgroup`, under which its threadgroup runs
+    /// as one row (the module docs).
     pub deep: bool,
     /// A kernel whose private arena lives in device memory (`memory::plan::ArenaLayout::device`):
     /// each invocation reaches its slot by its index in its dispatch ([`KernelDecl::arena_slot`]).
     pub private_arena: bool,
+    /// An object or mesh function: its workgroup is its pipeline's stated maximum `(sx, sy, sz)`,
+    /// made once at the pipeline's creation, and Metal's threadgroup of each draw is always the
+    /// region's nominal size `L` within it (the module docs' threadgroups at the stated maximum).
+    pub at_max: bool,
 }
 
 /// The dispatch family's module-scope objects: the kernel's, when the plan has one.
@@ -590,13 +588,11 @@ fn reads_region(b: KernelBuiltin, tile_sized: bool) -> bool {
 
 /// Whether a kernel's partial-threadgroups variant runs its grid in tiles
 /// ([`DispatchPlan::grid_edge`]): a kernel that does not observe its threadgroup partition
-/// (`pipeline::compile::partition`, decided from its AIR) under the identity domains, whose
-/// regions state their base on every dispatch ([`RegionSelect::Sized`]).
+/// (`pipeline::compile::partition`, decided from its AIR), whose regions state their base on
+/// every dispatch (the module docs).
 fn grid_edge(cx: &SelectCx<'_>) -> bool {
     use crate::pipeline::compile::partition::{partition, Partition};
-    cx.stage == crate::pipeline::sym::Stage::Kernel
-        && crate::lower::access::identity(cx.profile)
-        && partition(cx.entry) == Partition::Oblivious
+    cx.stage == crate::pipeline::sym::Stage::Kernel && partition(cx.entry) == Partition::Oblivious
 }
 
 /// Plan the kernel's dispatch under subgroup tier `tier`: the local-size form (flattened in the
@@ -682,9 +678,6 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         cx.facts.insert(RuntimeFact::LocalSizeConstraint {
             multiple: req.local_size_multiple,
         });
-        if cx.families.barrier.rows_only {
-            cx.facts.insert(RuntimeFact::RowLockstep);
-        }
     }
     // A flat grid reads the grid's size whatever builtins it reads, and so does a folded
     // variant its group counts; the plans of both state their variant.
@@ -700,11 +693,16 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
     if folded_groups {
         cx.facts.insert(RuntimeFact::FoldedGroups);
     }
-    if partial_groups {
-        cx.facts.insert(match cx.stage {
-            crate::pipeline::sym::Stage::Kernel => RuntimeFact::PartialThreadgroups,
-            _ => RuntimeFact::PartialObjectThreadgroups,
-        });
+    match cx.stage {
+        _ if !partial_groups => {}
+        crate::pipeline::sym::Stage::Kernel => {
+            cx.facts.insert(RuntimeFact::PartialThreadgroups);
+        }
+        crate::pipeline::sym::Stage::Object => {
+            cx.facts.insert(RuntimeFact::PartialObjectThreadgroups);
+        }
+        // A mesh threadgroup is never partial: Metal rounds a mesh grid down to whole ones.
+        _ => {}
     }
     let grid_edge = partial_groups && grid_edge(cx);
     if grid_edge {
@@ -725,13 +723,15 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         keys: SpecKey::dispatch_keys(cx.stage),
         folded_groups,
         draw_pieces: folded_groups && cx.stage == crate::pipeline::sym::Stage::Object,
-        object_grid: !folded_groups && cx.stage == crate::pipeline::sym::Stage::Object,
         partial_groups,
         grid_edge,
-        identity: crate::lower::access::identity(cx.profile),
         pinned_subgroup_size,
         deep,
         private_arena: cx.memory.priv_arena.device,
+        at_max: matches!(
+            cx.stage,
+            crate::pipeline::sym::Stage::Object | crate::pipeline::sym::Stage::Mesh
+        ),
     })
 }
 
@@ -976,8 +976,14 @@ pub struct KernelDecl {
     workgroup: ConstId,
     /// `SpecKey::DeepThreadgroup`, where the plan declares it ([`DispatchPlan::deep`]).
     deep: Option<ConstId>,
-    /// How the kernel tells a region, when it reads a grid builtin.
-    multi_region: Option<RegionSelect>,
+    /// The `MultiRegion` specialization constant, when the kernel reads a grid builtin. A kernel
+    /// tells a region of a dispatch the host knows (`dispatchThreads`, `dispatchThreadgroups`, or
+    /// a split of either, whose region the `DispatchRegion` push field states) from a whole
+    /// dispatch whose grid the GPU holds (an indirect one) by the region's grid: `region[1].xyz`
+    /// is Metal's `threads_per_grid` for every dispatch the host knows, and all 0 for an indirect
+    /// one, so one pipeline runs both. The base is the region's on every dispatch, and the
+    /// constant says only whether `L` is the region's nominal size.
+    multi_region: Option<ConstId>,
     local_id: Option<GlobalId>,
     local_index: Option<GlobalId>,
     workgroup_id: Option<GlobalId>,
@@ -988,13 +994,14 @@ pub struct KernelDecl {
     subgroup_local: Option<GlobalId>,
     /// The subgroup size the pipeline pins ([`DispatchPlan::pinned_subgroup_size`]).
     pinned_subgroup_size: Option<u32>,
-    /// An unfolded object function's grid ([`DispatchPlan::object_grid`]).
-    object_grid: bool,
     /// A function whose threadgroup may be partial ([`DispatchPlan::partial_groups`]).
     partial_groups: bool,
     /// Its threadgroups run whole, its invocations past the grid return
     /// ([`DispatchPlan::grid_edge`]).
     grid_edge: bool,
+    /// Metal's threadgroup is the region's `L` within a workgroup of the stated maximum
+    /// ([`DispatchPlan::at_max`]).
+    at_max: bool,
 }
 
 /// Declare the kernel's workgroup size (module scope, before the entry is declared), its
@@ -1288,19 +1295,15 @@ impl KernelDecl {
                 mb.workgroup_size(sn, one, one)?
             }
         };
-        let multi_region = match (dp.multi_region, dp.identity) {
-            (false, _) => None,
-            (true, identity) => {
+        let multi_region = match dp.multi_region {
+            false => None,
+            true => {
                 let b = mb.ty(Type::Bool)?;
-                let mr = mb.spec(
+                Some(mb.spec(
                     keys.multi_region,
                     b,
                     ConstBits(u64::from(defaults.multi_region)),
-                )?;
-                Some(match identity {
-                    true => RegionSelect::Sized(mr),
-                    false => RegionSelect::Spec(mr),
-                })
+                )?)
             }
         };
         let needs = Needs::of(dp);
@@ -1355,9 +1358,9 @@ impl KernelDecl {
             )?,
             subgroup_local: var(subgroups, B::SubgroupLocalInvocationId, u32_)?,
             pinned_subgroup_size: dp.pinned_subgroup_size,
-            object_grid: dp.object_grid,
             partial_groups: dp.partial_groups,
             grid_edge: dp.grid_edge,
+            at_max: dp.at_max,
         })
     }
 
@@ -1405,38 +1408,6 @@ impl KernelDecl {
         };
         let p = fb.module().global_value(g)?;
         fb.load(p, MemAccess::default())
-    }
-
-    /// Whether a simdgroup of the threadgroup may span two of its rows, so a lockstep barrier of
-    /// pairs that meet only across rows must run (`air::Lockstep::across_rows`): the threadgroup
-    /// has more than one row (`sy` or `sz` is not 1) and its rows are not whole simdgroups (`sx`
-    /// is not a multiple of 32). A simdgroup is 32 consecutive linear threads from a multiple of
-    /// 32, so otherwise each lies within one row. A test of specialization constants alone.
-    /// `None` where the threads' positions are not `lin` over `(sx, sy, sz)`: a tile function's
-    /// layout, partial threadgroups, a flat, folded or object grid, or the call's threadgroups.
-    pub fn rows_may_split(&self, fb: &mut FunctionBuilder<'_>) -> BResult<Option<SValue>> {
-        if self.tile
-            || self.partial_groups
-            || self.flat_grid
-            || self.call_threadgroups
-            || self.folded_groups
-            || self.object_grid
-        {
-            return Ok(None);
-        }
-        let [sx, sy, sz] = self.size;
-        let sx = fb.module().const_value(sx)?;
-        let sy = fb.module().const_value(sy)?;
-        let sz = fb.module().const_value(sz)?;
-        let one = Self::k(fb, 1)?;
-        let tall = fb.binary(BinOp::INotEqual, sy, one)?;
-        let deep = fb.binary(BinOp::INotEqual, sz, one)?;
-        let rows = fb.binary(BinOp::LogicalOr, tall, deep)?;
-        let low = Self::k(fb, 31)?;
-        let lanes = fb.binary(BinOp::BitwiseAnd, sx, low)?;
-        let zero = Self::k(fb, 0)?;
-        let ragged = fb.binary(BinOp::INotEqual, lanes, zero)?;
-        fb.binary(BinOp::LogicalAnd, rows, ragged).map(Some)
     }
 
     fn k(fb: &mut FunctionBuilder<'_>, n: u32) -> BResult<SValue> {
@@ -1590,11 +1561,11 @@ impl KernelDecl {
         fb: &mut FunctionBuilder<'_>,
         region: &mut RegionFn<'_>,
     ) -> BResult<Option<(SValue, SValue)>> {
-        let (true, false, Some(sel)) = (self.partial_groups, self.grid_edge, self.multi_region)
+        let (true, false, Some(_)) = (self.partial_groups, self.grid_edge, self.multi_region)
         else {
             return Ok(None);
         };
-        let mr = self.selected(fb, sel, region)?;
+        let mr = self.selected(fb, region)?;
         let r = region(fb)?;
         let r1 = fb.composite_extract(r, &[1])?;
         let flags = fb.composite_extract(r1, &[3])?;
@@ -1607,7 +1578,7 @@ impl KernelDecl {
         // The threadgroup's position and `L`: a folded variant's from its count (its local size
         // is `L`), every other's from its region.
         let (group, l) = if self.folded_groups {
-            (self.folded(fb, region)?.0, self.size3(fb)?)
+            (self.folded(fb, region)?.0, self.nominal(fb, region)?)
         } else {
             let (base, l) = self.region(fb, region)?;
             (self.group_pos(fb, base)?, l)
@@ -1619,8 +1590,23 @@ impl KernelDecl {
         let none = self.splat(fb, 0)?;
         let left = fb.select(inside, left, none)?;
         let runs = fb.glsl(GlslOp::UMin, &[left, l])?;
+        // At the stated maximum an unflagged threadgroup runs `L` of the workgroup's invocations,
+        // and every threadgroup answers the threads it runs.
+        if self.at_max {
+            let threads = fb.select(partial, runs, l)?;
+            return Ok(Some((Self::flag(fb, true)?, threads)));
+        }
         let s = self.size3(fb)?;
         Ok(Some((partial, fb.select(partial, runs, s)?)))
+    }
+
+    /// Metal's threadgroup size: the region's nominal `L` at the stated maximum
+    /// ([`DispatchPlan::at_max`]), else `(sx, sy, sz)`.
+    fn nominal(&self, fb: &mut FunctionBuilder<'_>, region: &mut RegionFn<'_>) -> BResult<SValue> {
+        match self.at_max {
+            true => Ok(self.region(fb, region)?.1),
+            false => self.size3(fb),
+        }
     }
 
     /// Whether the invocation is one of its threadgroup's threads: `lin` below the threads a
@@ -1655,7 +1641,7 @@ impl KernelDecl {
         fb: &mut FunctionBuilder<'_>,
         region: &mut RegionFn<'_>,
     ) -> BResult<SValue> {
-        let Some(RegionSelect::Sized(sized)) = self.multi_region else {
+        let Some(sized) = self.multi_region else {
             return Err(dangling_value());
         };
         let r = region(fb)?;
@@ -1699,7 +1685,7 @@ impl KernelDecl {
         fb: &mut FunctionBuilder<'_>,
         region: &mut RegionFn<'_>,
     ) -> BResult<SValue> {
-        let Some(RegionSelect::Sized(_)) = self.multi_region else {
+        let Some(_) = self.multi_region else {
             return Err(dangling_value());
         };
         let r = region(fb)?;
@@ -1720,7 +1706,7 @@ impl KernelDecl {
         fb: &mut FunctionBuilder<'_>,
         region: &mut RegionFn<'_>,
     ) -> BResult<SValue> {
-        let Some(RegionSelect::Sized(_)) = self.multi_region else {
+        let Some(_) = self.multi_region else {
             return Err(dangling_value());
         };
         let r = region(fb)?;
@@ -1748,8 +1734,8 @@ impl KernelDecl {
     /// 2 quads (the last 1 where `qh` is odd), within such a row over its blocks 4 quads wide (the
     /// last narrower), and within a block over its quads row-major: so a full column is `8 · qh`
     /// quads, its row `2 · cw` for a column `cw` wide, and its block `4 · rh` for a row `rh` high.
-    /// Every divisor is at least 1 for any local size, so the shapes the binder refuses never divide
-    /// by zero.
+    /// Every divisor is at least 1 for any local size, so the shapes the binder refuses never
+    /// divide by zero.
     fn tile_pos(&self, fb: &mut FunctionBuilder<'_>, lin: SValue) -> BResult<SValue> {
         let bin = |fb: &mut FunctionBuilder<'_>, op, a, n: u32| -> BResult<SValue> {
             let n = Self::k(fb, n)?;
@@ -1868,8 +1854,8 @@ impl KernelDecl {
     }
 
     /// The region base and Metal's nominal threadgroup size `L` under `MultiRegion`, or `(0, (sx,
-    /// sy, sz))` when the kernel reads no grid builtin. Under [`RegionSelect::Sized`] the base is
-    /// the region's whatever `MultiRegion` says, and `L` the region's nominal size only under it,
+    /// sy, sz))` when the kernel reads no grid builtin. The base is the region's whatever
+    /// `MultiRegion` says, and `L` the region's nominal size only under it,
     /// so a pipeline specialized at 0 reads the base alone.
     fn region(
         &self,
@@ -1877,7 +1863,7 @@ impl KernelDecl {
         region: &mut RegionFn<'_>,
     ) -> BResult<(Option<SValue>, SValue)> {
         let s = self.size3(fb)?;
-        let Some(sel) = self.multi_region else {
+        let Some(sized) = self.multi_region else {
             return Ok((None, s));
         };
         let r = region(fb)?;
@@ -1894,20 +1880,13 @@ impl KernelDecl {
             axes.push(fb.binary(BinOp::IAdd, bits, one)?);
         }
         let nominal = fb.composite_construct(self.uvec3, &axes)?;
-        match sel {
-            RegionSelect::Spec(_) => {
-                let mr = self.selected(fb, sel, region)?;
-                let zero = self.splat(fb, 0)?;
-                let base = fb.select(mr, base, zero)?;
-                let l = fb.select(mr, nominal, s)?;
-                Ok((Some(base), l))
-            }
-            RegionSelect::Sized(sized) => {
-                let sized = fb.module().const_value(sized)?;
-                let l = fb.select(sized, nominal, s)?;
-                Ok((Some(base), l))
-            }
+        // At the stated maximum Metal's threadgroup is always the region's.
+        if self.at_max {
+            return Ok((Some(base), nominal));
         }
+        let sized = fb.module().const_value(sized)?;
+        let l = fb.select(sized, nominal, s)?;
+        Ok((Some(base), l))
     }
 
     /// `threads_per_grid` under `MultiRegion`: `region[1].xyz`.
@@ -1916,42 +1895,32 @@ impl KernelDecl {
         fb: &mut FunctionBuilder<'_>,
         region: &mut RegionFn<'_>,
     ) -> BResult<Option<(SValue, SValue)>> {
-        let Some(sel) = self.multi_region else {
+        let Some(_) = self.multi_region else {
             return Ok(None);
         };
-        let mr = self.selected(fb, sel, region)?;
+        let mr = self.selected(fb, region)?;
         let r = region(fb)?;
         let r1 = fb.composite_extract(r, &[1])?;
         Ok(Some((mr, fb.vector_shuffle(r1, r1, &[0, 1, 2])?)))
     }
 
-    /// Whether the dispatch is a region (a `bool`): `MultiRegion`, or under the identity domains
-    /// whether the region's grid `region[1].xyz` is not all 0.
-    fn selected(
-        &self,
-        fb: &mut FunctionBuilder<'_>,
-        sel: RegionSelect,
-        region: &mut RegionFn<'_>,
-    ) -> BResult<SValue> {
-        match sel {
-            RegionSelect::Spec(mr) => fb.module().const_value(mr),
-            RegionSelect::Sized(_) => {
-                let r = region(fb)?;
-                let r1 = fb.composite_extract(r, &[1])?;
-                let [x, y, z] = [0, 1, 2].map(|i| fb.composite_extract(r1, &[i]));
-                let xy = fb.binary(BinOp::BitwiseOr, x?, y?)?;
-                let any = fb.binary(BinOp::BitwiseOr, xy, z?)?;
-                let zero = Self::k(fb, 0)?;
-                fb.binary(BinOp::INotEqual, any, zero)
-            }
-        }
+    /// Whether the dispatch is a region (a `bool`): whether the region's grid `region[1].xyz` is
+    /// not all 0.
+    fn selected(&self, fb: &mut FunctionBuilder<'_>, region: &mut RegionFn<'_>) -> BResult<SValue> {
+        let r = region(fb)?;
+        let r1 = fb.composite_extract(r, &[1])?;
+        let [x, y, z] = [0, 1, 2].map(|i| fb.composite_extract(r1, &[i]));
+        let xy = fb.binary(BinOp::BitwiseOr, x?, y?)?;
+        let any = fb.binary(BinOp::BitwiseOr, xy, z?)?;
+        let zero = Self::k(fb, 0)?;
+        fb.binary(BinOp::INotEqual, any, zero)
     }
 
     /// A flat grid's thread position in the grid (a `uvec3`) and whether the invocation is inside
     /// the grid: its index `((wz · ny + wy) · nx + wx) · N + LocalInvocationIndex` over the
     /// dispatch (`lin` for the call's threadgroups, [`Self::lin`]), with `N = sx·sy·sz`, counted
-    /// over `threads_per_grid` (`region[1].xyz`) `x` fastest. Inside the grid each axis's position is below its size, so it fits its `u32`;
-    /// past it the position is unused.
+    /// over `threads_per_grid` (`region[1].xyz`) `x` fastest. Inside the grid each axis's position
+    /// is below its size, so it fits its `u32`; past it the position is unused.
     ///
     /// Three arms, each chosen by values uniform over the workgroup, so a workgroup takes one:
     ///
@@ -2173,9 +2142,9 @@ impl KernelDecl {
     /// over the dispatch (plus `DrawIndex · nx · ny · nz` for a folded object function, whose
     /// draw's pieces each run that many), counted over Metal's group counts `x` fastest, all in 64
     /// bits. A kernel's counts are `threads_per_grid / (sx, sy, sz)` (`region[1].xyz`); a folded
-    /// object function's are the record's base words (`region[0].xyz`, which no folded variant
-    /// reads as a base), since its threads per grid are Metal's, wrapped to 32 bits
-    /// (`bind::metal_object_grid`). Every value it reads is the workgroup's, so the whole workgroup
+    /// object function's are its draw's counts, read at `GroupCountsAddress` into `region[0].xyz`,
+    /// which no folded variant reads as a base (`access::object_region`), since its threads per
+    /// grid are Metal's, wrapped to 32 bits. Every value it reads is the workgroup's, so the whole workgroup
     /// is inside or past. Inside the grid each axis's position is below its
     /// count, so it fits its `u32`; past it the position is unused. A count of zero runs no
     /// workgroup (the preprocess writes a zero dispatch), so no running invocation divides by it.
@@ -2245,6 +2214,18 @@ impl KernelDecl {
         Ok((pos, inside))
     }
 
+    /// A folded object function's group counts: its region's first `xyz`
+    /// (`access::object_region`, which reads them at the draw's `GroupCountsAddress`).
+    fn object_counts(
+        &self,
+        fb: &mut FunctionBuilder<'_>,
+        region: &mut RegionFn<'_>,
+    ) -> BResult<SValue> {
+        let r = region(fb)?;
+        let first = fb.composite_extract(r, &[0])?;
+        fb.vector_shuffle(first, first, &[0, 1, 2])
+    }
+
     /// The threadgroup position in the Metal grid: `base + WorkgroupId`.
     fn group_pos(&self, fb: &mut FunctionBuilder<'_>, base: Option<SValue>) -> BResult<SValue> {
         let wg = self.load(fb, self.workgroup_id)?;
@@ -2272,7 +2253,8 @@ impl KernelDecl {
     }
 
     /// The threads the threadgroup runs, `(sx, sy, sz)`, whatever threadgroup Metal answers: a
-    /// tile function's staging covers its tile with them (`lower::access::tile`).
+    /// tile function's staging covers its tile with them (`lower::access::tile`), and an object or
+    /// mesh entry's wrapper strides its slots over them (`lower::mesh`).
     pub fn running_threads(&self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
         self.size3(fb)
     }
@@ -2298,10 +2280,26 @@ impl KernelDecl {
                 K::ThreadgroupPositionInGrid => return Ok(self.folded(fb, region)?.0),
                 K::ThreadPositionInGrid => {
                     let g = self.folded(fb, region)?.0;
-                    let s = self.size3(fb)?;
+                    let s = self.nominal(fb, region)?;
                     let first = fb.binary(BinOp::IMul, g, s)?;
                     let pos = self.local_pos(fb, region)?;
                     return fb.binary(BinOp::IAdd, first, pos);
+                }
+                // A folded object function's grid is its draw's group counts (`region[0].xyz`,
+                // read at their address), and its threads per grid the counts times `L`, wrapping
+                // as Metal's do, or the region's grid where its draw states one (a draw of
+                // threads).
+                K::ThreadgroupsPerGrid if self.draw_index.is_some() => {
+                    return self.object_counts(fb, region);
+                }
+                K::ThreadsPerGrid if self.draw_index.is_some() => {
+                    let counts = self.object_counts(fb, region)?;
+                    let l = self.nominal(fb, region)?;
+                    let whole = fb.binary(BinOp::IMul, counts, l)?;
+                    return match self.region_threads(fb, region)? {
+                        Some((mr, t)) => fb.select(mr, t, whole),
+                        None => Ok(whole),
+                    };
                 }
                 _ => {}
             }
@@ -2375,7 +2373,7 @@ impl KernelDecl {
             }
             K::ThreadsPerGrid => {
                 let groups = self.load(fb, self.num_workgroups)?;
-                let s = self.size3(fb)?;
+                let s = self.nominal(fb, region)?;
                 let single = fb.binary(BinOp::IMul, groups, s)?;
                 match self.region_threads(fb, region)? {
                     Some((mr, t)) => fb.select(mr, t, single),
@@ -2383,13 +2381,7 @@ impl KernelDecl {
                 }
             }
             K::ThreadgroupsPerGrid => {
-                let mut groups = self.load(fb, self.num_workgroups)?;
-                // An object function's grid: the threadgroups its wrapped threads fill.
-                if self.object_grid {
-                    let s = self.size3(fb)?;
-                    let threads = fb.binary(BinOp::IMul, groups, s)?;
-                    groups = self.ceil_div(fb, threads, s)?;
-                }
+                let groups = self.load(fb, self.num_workgroups)?;
                 match self.region_threads(fb, region)? {
                     Some((mr, t)) => {
                         let (_, l) = self.region(fb, region)?;

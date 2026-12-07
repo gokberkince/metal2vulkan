@@ -1,14 +1,16 @@
 //! `DeviceProfile` and its translation-relevant fields.
 //!
-//! `Device::from_queries(desc, policy)` is the only producer of a [`DeviceProfile`]. The profile is the
-//! normalized projection of a device description plus the policy; lowering selects representations
-//! from it and nothing else. Derivation lives in `device::derive`, the fingerprint in
+//! `Device::from_queries(desc)` is the only producer of a [`DeviceProfile`]. The profile is the
+//! normalized projection of a device description; lowering selects representations from it and
+//! nothing else. Derivation lives in `device::derive`, the fingerprint in
 //! [`DeviceProfile::fingerprint`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::container::Hash256;
-use crate::device::requirements::{ApiVersion, FormatUsage, VkExtension, VkFeature, VkProperty};
+use crate::device::requirements::{
+    ApiVersion, FormatUsage, VkExtension, VkFeature, VkLimit, VkProperty,
+};
 use crate::device::subgroup::{SimdClass, SubgroupModel, Tier};
 use crate::error::{Capability, Unsupported};
 use crate::pipeline::sym::Stage;
@@ -144,12 +146,68 @@ impl DeviceProfile {
             l.max_descriptor_set_update_after_bind_storage_buffers,
             l.max_per_stage_resources,
         ];
-        f.pointer_domain == PointerDomain::Identity
-            && f.enabled.features.contains(&VkFeature::PipelineRobustness)
+        f.enabled.features.contains(&VkFeature::PipelineRobustness)
             && l.robust_buffer_access2
             && l.robust_buffer_access_update_after_bind
             && buffers.iter().all(|&limit| limit >= KERNEL_BUFFER_BINDINGS)
             && u64::from(l.max_storage_buffer_range) >= IDENTITY_BUFFER_BYTES.saturating_add(ahead)
+    }
+
+    /// Whether the device holds the second-plane array (set 2, docs/API.md section 5): element `i`
+    /// the second plane of the texture at index `i` whose format Metal holds in two planes, which
+    /// a function lowered for such textures reads beside the texture's own. It is the device's
+    /// update-after-bind limits holding the array beside set 1's arrays in one layout: per stage
+    /// and per set, 262,144 sampled images (the sampled-image array's textures and second
+    /// elements, the uniform texel buffers, and the second planes, 65,536 each); per stage, the
+    /// resources those, 196,608 storage images (the storage-image array's textures and level
+    /// elements and the storage texel buffers) and the device's `maxColorAttachments`; and in all
+    /// pools those with 24,000 sampler descriptors. A device that answers otherwise holds no such
+    /// array: the format mapping refuses it a texture of a format held in two planes, naming the
+    /// first limit it misses, and a layout whose stages read a second plane is refused the same
+    /// way. The runtime's floor holds 196,608 sampled images, so a device can meet the floor and
+    /// not hold the array.
+    pub fn second_planes(&self) -> bool {
+        self.second_plane_limit().is_none()
+    }
+
+    /// The first limit of [`second_planes`](Self::second_planes) the device misses, as a
+    /// refusal names it: the limit, the count the array needs and the device's.
+    pub(crate) fn second_plane_limit(&self) -> Option<Capability> {
+        use crate::pipeline::link::{
+            IDENTITY_SAMPLER_DESCRIPTORS as SAMPLERS, IDENTITY_STORAGE_IMAGES as STORAGE,
+            SECOND_PLANE_SAMPLED_IMAGES as SAMPLED,
+        };
+        let l = &self.fields.limits;
+        let resources = (SAMPLED + STORAGE).saturating_add(l.max_color_attachments);
+        [
+            (
+                VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
+                SAMPLED,
+                l.max_per_stage_descriptor_update_after_bind_sampled_images,
+            ),
+            (
+                VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
+                SAMPLED,
+                l.max_descriptor_set_update_after_bind_sampled_images,
+            ),
+            (
+                VkLimit::MaxPerStageUpdateAfterBindResources,
+                resources,
+                l.max_per_stage_update_after_bind_resources,
+            ),
+            (
+                VkLimit::MaxUpdateAfterBindDescriptorsInAllPools,
+                SAMPLED + STORAGE + SAMPLERS,
+                l.max_update_after_bind_descriptors_in_all_pools,
+            ),
+        ]
+        .into_iter()
+        .find(|&(_, required, available)| available < required)
+        .map(|(limit, required, available)| Capability::Limit {
+            limit,
+            required: u64::from(required),
+            available: u64::from(available),
+        })
     }
 
     /// The alignment at which a binder starts a buffer argument's descriptor range in the
@@ -268,23 +326,6 @@ impl DeviceProfile {
         needs
     }
 
-    /// What this profile lacks of Profile A's device-address requirements: `bufferDeviceAddress`
-    /// and `shaderInt64`, whichever are missing, in that order. Empty exactly when the profile
-    /// reaches buffers by device address (Profile A). A Profile F refusal that device addresses
-    /// would lift needs this one conjunct, so a device that has one of the two features is never
-    /// told it needs that feature.
-    pub fn addressed_needs(&self) -> Vec<Capability> {
-        let f = &self.fields;
-        let mut needs = Vec::new();
-        if !f.descriptors.buffer_device_address {
-            needs.push(Capability::Feature(VkFeature::BufferDeviceAddress));
-        }
-        if !f.leaf.int64 {
-            needs.push(Capability::Feature(VkFeature::ShaderInt64));
-        }
-        needs
-    }
-
     /// What `spirv-val` validates a module compiled for this profile under (the L3): each of the
     /// target environments with the relaxations. Every module the crate returns for the profile has
     /// requirements within it ([`DeviceProfile::check`]) and is valid under each; the crate's own
@@ -315,7 +356,7 @@ impl DeviceProfile {
         }
     }
 
-    /// A SHA-256 over **every** field, policy included.
+    /// A SHA-256 over **every** field.
     ///
     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
     /// domain tag: it is total by construction (a new field is hashed without further code) and
@@ -333,19 +374,20 @@ impl DeviceProfile {
 /// Count one derivation ([`FINGERPRINTS_DERIVED`]).
 #[cfg(test)]
 fn note_fingerprint_derived() {
-    FINGERPRINTS_DERIVED.with(|n| n.set(n.get() + 1));
+    FINGERPRINTS_DERIVED.with(|count| count.set(count.get() + 1));
 }
 
 /// Count one derivation; nothing outside the crate's own tests.
 #[cfg(not(test))]
 fn note_fingerprint_derived() {}
 
-/// The profile fingerprints derived on this thread, which `tests::profile`'s count reads: a
-/// device's compiles must add none to what its own making derived. Per thread, because the test
-/// harness runs other tests at the same time and their devices derive fingerprints too (a
-/// process-wide count failed the test whenever one did so between its two readings).
 #[cfg(test)]
 thread_local! {
+    /// The profile fingerprints derived on this thread, which `tests::profile_fingerprint_derived`'s
+    /// count reads: a device's compiles must add none to what its own making derived. Per thread,
+    /// because a test harness that runs tests as threads of one process runs others beside it,
+    /// and their devices derive fingerprints of their own; the device's making and its compiles
+    /// run on the test's thread.
     static FINGERPRINTS_DERIVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -387,13 +429,9 @@ pub const KERNEL_BUFFER_BINDINGS: u32 = 31;
 /// whose accesses add 32-bit offsets read as signed to its address (`docs/API.md` section 1).
 pub const IDENTITY_BUFFER_BYTES: u64 = 1 << 31;
 
-/// Every field of a profile, policy included. The fingerprint hashes all of them.
+/// Every field of a profile. The fingerprint hashes all of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileFields {
-    /// Memory's A/F split.
-    pub buffer_access: BufferAccess,
-    pub pointer_domain: PointerDomain,
-    pub handle_domain: HandleDomain,
     pub leaf: LeafCaps,
     pub subgroup: SubgroupModel,
     pub images: ImageCaps,
@@ -478,60 +516,11 @@ impl EnabledCaps {
     }
 }
 
-/// Memory profile: Profile A (`Addressed`, buffer device address available) or Profile F
-/// (`Floor`, descriptors only).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BufferAccess {
-    Addressed,
-    Floor,
-}
-
-/// How pointer values are resolved to resources. A device takes `Identity` only with
-/// [`HandleDomain::Identity`], and the other two together.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum PointerDomain {
-    /// The sorted resident set of bound arguments and used resources. It exists for the
-    /// validation executor only
-    /// ([`DevicePolicy::RESIDENT_TABLES`](crate::device::DevicePolicy::RESIDENT_TABLES)), which
-    /// builds the resident root itself.
-    ResidentTable,
-    /// Pointers are device addresses used directly: a `device` or `constant` pointer is the
-    /// 64-bit Vulkan device address of the byte it names, as Metal's `gpuAddress` is, and a
-    /// buffer slot is reached at its own address, pushed, and a pointer loaded from
-    /// memory or made from an integer is the address it holds, used directly. Needs
-    /// `bufferDeviceAddress` and `shaderInt64`. So far it lowers a kernel that reaches memory
-    /// only through its buffer slots and such addresses, and, on `Device::from_queries`' profile,
-    /// a vertex or fragment function that does; any other function is refused as
-    /// [`Feature::IdentityDomains`](crate::error::Feature::IdentityDomains).
-    Identity,
-}
-
-/// How resource handles are resolved. A device takes `Identity` only with
-/// [`PointerDomain::Identity`], and the other two together.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum HandleDomain {
-    /// The handle table plus the set-1 heap. It exists for the validation executor only
-    /// ([`DevicePolicy::RESIDENT_TABLES`](crate::device::DevicePolicy::RESIDENT_TABLES)), which
-    /// builds the handle table itself.
-    Table,
-    /// A texture's or sampler's handle is its `gpuResourceID`: the low 32 bits index the
-    /// pipeline's descriptor arrays and the high 32 bits are the word of its Metal descriptor
-    /// (`docs/RESOURCE-ID.md`). A texture or sampler use with no form under it is refused as
-    /// [`Feature::IdentityDomains`](crate::error::Feature::IdentityDomains).
-    Identity,
-}
-
 /// Leaf arithmetic, storage, and atomic capabilities.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LeafCaps {
     pub int8: bool,
     pub int16: bool,
-    pub int64: bool,
     pub float16: bool,
     pub float64: bool,
     pub storage_buffer_8bit: bool,
@@ -540,7 +529,6 @@ pub struct LeafCaps {
     pub shared_int64_atomics: bool,
     pub vertex_stores_and_atomics: bool,
     pub fragment_stores_and_atomics: bool,
-    pub zero_initialize_workgroup_memory: bool,
 }
 
 /// Image and sampler capabilities ([`DeviceProfile::images`]). Each field without its own note is
@@ -684,14 +672,12 @@ pub struct Limits {
     pub max_per_stage_descriptor_storage_buffers: u32,
     pub max_per_stage_descriptor_sampled_images: u32,
     pub max_per_stage_descriptor_storage_images: u32,
-    pub max_per_stage_descriptor_input_attachments: u32,
     pub max_per_stage_resources: u32,
     pub max_descriptor_set_samplers: u32,
     pub max_descriptor_set_uniform_buffers: u32,
     pub max_descriptor_set_storage_buffers: u32,
     pub max_descriptor_set_sampled_images: u32,
     pub max_descriptor_set_storage_images: u32,
-    pub max_descriptor_set_input_attachments: u32,
     pub max_descriptor_set_update_after_bind_samplers: u32,
     pub max_descriptor_set_update_after_bind_sampled_images: u32,
     pub max_descriptor_set_update_after_bind_storage_images: u32,
@@ -699,6 +685,9 @@ pub struct Limits {
     pub max_per_stage_descriptor_update_after_bind_sampled_images: u32,
     pub max_per_stage_descriptor_update_after_bind_storage_images: u32,
     pub max_per_stage_update_after_bind_resources: u32,
+    /// `maxUpdateAfterBindDescriptorsInAllPools`: the descriptors of every update-after-bind pool,
+    /// which sets 1 and 2 count against ([`DeviceProfile::second_planes`]).
+    pub max_update_after_bind_descriptors_in_all_pools: u32,
     pub max_storage_buffer_range: u32,
     pub max_uniform_buffer_range: u32,
     pub min_storage_buffer_offset_alignment: u64,

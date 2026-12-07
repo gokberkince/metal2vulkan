@@ -112,6 +112,24 @@ impl WordMem for ViewMem {
         fb.store(p, value, access)
     }
 
+    fn sixteen(&mut self, fb: &mut FunctionBuilder<'_>, off: SValue) -> BResult<Option<SValue>> {
+        if self.2.vec(4).is_none() {
+            return Ok(None);
+        }
+        super::quad::multiple_of_16(fb, off).map(Some)
+    }
+
+    fn write_sixteen(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        off: SValue,
+        value: SValue,
+    ) -> BResult<()> {
+        let four = k32(fb, 4)?;
+        let index = u32_op(fb, BinOp::ShiftRightLogical, off, four)?;
+        self.write_vec(fb, 4, index, value)
+    }
+
     fn write_bits(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
@@ -237,6 +255,25 @@ impl WordMem for Mem {
         }
     }
 
+    fn sixteen(&mut self, fb: &mut FunctionBuilder<'_>, off: SValue) -> BResult<Option<SValue>> {
+        match self {
+            Mem::View(m) => m.sixteen(fb, off),
+            Mem::Psb(m) => m.sixteen(fb, off),
+        }
+    }
+
+    fn write_sixteen(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        off: SValue,
+        value: SValue,
+    ) -> BResult<()> {
+        match self {
+            Mem::View(m) => m.write_sixteen(fb, off, value),
+            Mem::Psb(m) => m.write_sixteen(fb, off, value),
+        }
+    }
+
     fn read_whole(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
@@ -282,11 +319,13 @@ pub(super) struct Prepared {
 }
 
 /// Prepare `t` for an access of `n` bytes at Metal offset `m`, a load or a copy's read where
-/// `read`.
+/// `read`, a speculative load where `speculative`.
 ///
 /// Under the identity domains a slot an access may reach at an offset that is not a
-/// translation-time constant (`AccessPlan::variable`) is checked where `m` is not a constant,
-/// against its buffer (`psb::in_buffer`): `m`, read as signed, plus the bytes before the bind
+/// translation-time constant (`AccessPlan::variable`) is checked where `m` is not a constant, or
+/// for a speculative load (`Access::speculative`, a load the program did not run there, which a
+/// binding shorter than the object or none at all may not hold) at any `m`, against its buffer
+/// (`psb::in_buffer`): `m`, read as signed, plus the bytes before the bind
 /// offset, under the slot's limit for `n` bytes (`psb::limit`), both from the slot's `SlotBounds`
 /// and made once per function (`EmitCx::slot_limit`), the normative check (`contain::in_bounds`)
 /// in `u32`. So an offset before the bind offset is inside where the
@@ -305,8 +344,9 @@ pub(super) fn prepare(
     t: &Target,
     m: SValue,
     (n, read): (u32, bool),
+    speculative: bool,
 ) -> BResult<Prepared> {
-    prepare_access(cx, fb, t, m, (n, read), false)
+    prepare_access(cx, fb, t, m, (n, read), (false, speculative))
 }
 
 /// [`prepare`] for an atomic of `n` bytes: a storage view's atomic is checked against its bound
@@ -320,7 +360,7 @@ pub(super) fn prepare_atomic(
     m: SValue,
     n: u32,
 ) -> BResult<Prepared> {
-    prepare_access(cx, fb, t, m, (n, false), true)
+    prepare_access(cx, fb, t, m, (n, false), (true, false))
 }
 
 /// [`prepare`], a robust storage view checked where `atomic`.
@@ -330,40 +370,33 @@ fn prepare_access(
     t: &Target,
     m: SValue,
     (n, read): (u32, bool),
-    atomic: bool,
+    (atomic, speculative): (bool, bool),
 ) -> BResult<Prepared> {
     let Some(choice) = cx.plan.slots.get(t.slot).copied().flatten() else {
         return Err(cx.fail("an access names an unplanned slot"));
     };
     let lowering = cx.plan.families.access.slots.get(t.slot).copied().flatten();
     let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
-    if let Some(SlotLowering::Psb { start }) = lowering {
-        // Under the identity domains a slot whose address the binder holds to an alignment is
-        // reached from that address as it is (its biased word), a leaf at an offset proven a
-        // multiple of 8 or 16 accessed at that alignment up to the address's; any other from the
-        // word below each access.
+    if let Some(SlotLowering::Psb { .. }) = lowering {
+        // A slot whose address the binder holds to an alignment is reached from that address as
+        // it is (its biased word), a leaf at an offset proven a multiple of 8 or 16 accessed at
+        // that alignment up to the address's; any other from the word below each access.
         let aligned = cx.plan.families.access.aligned.get(&t.slot).copied();
-        let a = if cx.plan.families.access.identity {
-            match aligned {
-                Some(held) => {
-                    let base = super::pointer::direct_base(cx, fb, choice.slot)?;
-                    psb::prepare_direct(base, m, held)
-                }
-                None => {
-                    let address = super::pointer::slot_address(cx, fb, choice.slot)?;
-                    psb::prepare_at(fb, address, m)?
-                }
+        let a = match aligned {
+            Some(held) => {
+                let base = super::pointer::direct_base(cx, fb, choice.slot)?;
+                psb::prepare_direct(base, m, held)
             }
-        } else {
-            let table = cx.push_field(fb, PushField::RootTableAddress)?;
-            let contained = cx.plan.families.access.psb_contained;
-            psb::prepare(fb, table, t.root, m, start, n, contained)?
+            None => {
+                let address = super::pointer::slot_address(cx, fb, choice.slot)?;
+                psb::prepare_at(fb, address, m)?
+            }
         };
         let units = cx.plan.families.access.psb_units;
         let read_only = cx.plan.families.access.unwritten.contains(&t.slot);
         let mut mem = a.mem.with(ops).with_units(units).read_only(read_only);
         let checked = cx.plan.families.access.variable.contains(&choice.slot)
-            && leaf::known(fb, m)?.is_none();
+            && (speculative || leaf::known(fb, m)?.is_none());
         if checked {
             let limit = cx.slot_limit(fb, choice.slot, n)?;
             let inb = psb::in_buffer(fb, m, limit)?;
@@ -486,7 +519,7 @@ fn fat(fb: &mut FunctionBuilder<'_>, ty: TypeId, root: SValue, off: SValue) -> B
 }
 
 /// The accessed value of a load, or the stored value's store.
-fn access(
+pub(super) fn access(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     a: &Access,
@@ -516,7 +549,14 @@ pub(super) fn access_at(
     };
     let mut prepared = Vec::with_capacity(a.targets.len());
     for t in &a.targets {
-        let mut p = prepare(cx, fb, t, m, (a.leaf.bytes, stored.is_none()))?;
+        let mut p = prepare(
+            cx,
+            fb,
+            t,
+            m,
+            (a.leaf.bytes, stored.is_none()),
+            a.speculative,
+        )?;
         p.mem = p.mem.with(ops);
         prepared.push((t.root, t.slot, p));
     }
@@ -623,8 +663,8 @@ pub(super) fn index_u32(
             let zero = k32(fb, 0)?;
             fb.select(x, one, zero)
         }
-        // A `u64`, or two words without `shaderInt64`.
-        IndexForm::Wide => crate::lower::arith::wide::low_word(fb, x),
+        // A `u64`.
+        IndexForm::Wide => crate::lower::arith::ops::low_word(fb, x),
     }
 }
 
@@ -715,6 +755,8 @@ pub fn emit(
             let v = cx.operand(fb, val)?;
             access(cx, fb, a, Some(v)).map(|_| ())
         }
+        AccessStrategy::Quad(q) => super::quad::emit(cx, fb, q),
+        AccessStrategy::Joined => Ok(()),
         AccessStrategy::Local(l) => super::local::emit(cx, fb, vid, l),
         AccessStrategy::Atomic(a) => super::atomic::emit(cx, fb, vid, a),
         AccessStrategy::Blob(b) => super::blob::emit(cx, fb, vid, b),

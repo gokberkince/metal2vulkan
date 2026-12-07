@@ -13,7 +13,6 @@ use crate::error::{
 };
 use crate::metal;
 use crate::pipeline::interface::PatchDomain;
-use crate::pipeline::sym::SampledType;
 use crate::vk;
 
 /// Fixed-function state of a render pipeline.
@@ -26,7 +25,10 @@ pub struct GraphicsState {
     /// within the class and the primitive restart Metal applies to it, both from
     /// [`metal::state::input_assembly`].
     pub topology: vk::PrimitiveTopology,
-    /// Color attachments by Metal index; `None` for an absent attachment. Build
+    /// Color attachments by Metal index; `None` for an absent attachment. Past the last, the
+    /// alpha plane of each `RGB10A8_2P_XR10` attachment, in index order
+    /// ([`metal::format::second_plane_attachments`]),
+    /// which a pass renders at the same places. Build
     /// `VkPipelineColorBlendStateCreateInfo::pAttachments` from
     /// [`color_blend_attachments`](GraphicsState::color_blend_attachments), which also states
     /// the elements of absent attachments.
@@ -50,9 +52,6 @@ pub struct GraphicsState {
     pub rasterizer_discard: bool,
     /// State the consumer must make dynamic (or turn into its own pipeline variants).
     pub dynamic_states: Vec<vk::DynamicState>,
-    /// Framebuffer-fetch inputs. In a pipeline of more than one sample the fragment function runs
-    /// once per covered sample and reads its own sample of each.
-    pub input_attachments: Vec<InputAttachmentUse>,
     /// Metal's `maxVertexAmplificationCount` (1 without vertex amplification): a draw with this
     /// pipeline amplifies each vertex by a count in `[1, max_vertex_amplification_count]`, or,
     /// above 1, by a larger count too, as plain Metal draws one. Above 1 the pipeline is a
@@ -186,6 +185,24 @@ pub struct GraphicsState {
     /// attachments' states already draw them. `None` with the logic operation off, and for those.
     #[cfg_attr(feature = "serde", serde(default))]
     pub logic_op: Option<vk::LogicOp>,
+    /// A mesh render pipeline's `maxTotalThreadsPerObjectThreadgroup` by Metal's rule, before
+    /// any device limit: the threads of the descriptor's required object threadgroup size where
+    /// it states one, else its maximum where it states one, else the object function's
+    /// `[[max_total_threads_per_threadgroup(n)]]`, else 1024, each as an M3 recorded (an M3 Max,
+    /// macOS 27.0.1, a first compile, the conformance probe `mesh_pipeline_limits.m`; Metal's
+    /// headers state no default). `None` for a
+    /// pipeline without an object function. A consumer answers the least of it and the task
+    /// stage's `maxTaskWorkGroupInvocations` and `maxTaskWorkGroupSize[0]`, and specializes the
+    /// object stage's workgroup to that many threads (`SpecKey::ObjectLocalSize`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_total_threads_per_object_threadgroup: Option<u32>,
+    /// A mesh render pipeline's `maxTotalThreadsPerMeshThreadgroup` by Metal's rule, as
+    /// [`max_total_threads_per_object_threadgroup`](Self::max_total_threads_per_object_threadgroup)
+    /// states it for the mesh function, its device limits the mesh stage's
+    /// (`maxMeshWorkGroupInvocations`, `maxMeshWorkGroupSize[0]`) and its workgroup's keys
+    /// `SpecKey::LocalSize`. `None` for a pipeline without a mesh function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_total_threads_per_mesh_threadgroup: Option<u32>,
 }
 
 /// What a consumer and the binder need of a tessellation pipeline.
@@ -195,11 +212,11 @@ pub struct GraphicsState {
 /// `patch_control_points` (1) control point: its vertex stage passes Vulkan's vertex index (the
 /// patch's position, `patchStart` included) and instance index (the base instance included) to
 /// its control stage, which reads the patch's tessellation factors at the position from the
-/// encoder's factor buffer (`SyntheticBinding::TessellationFactors`) and hands Metal's patch
+/// encoder's factor buffer (`PushField::TessellationFactorAddress`) and hands Metal's patch
 /// index (the position, or the draw's patch index buffer's word there,
-/// `SyntheticBinding::PatchIndices`), the instance index, and each control point's element (the
+/// `PushField::PatchIndexAddress`), the instance index, and each control point's element (the
 /// patch index times `control_points` plus the point's, or the control-point index buffer's
-/// index there, `SyntheticBinding::ControlPointIndices`) to the evaluation stage.
+/// index there, `PushField::ControlPointIndexAddress`) to the evaluation stage.
 ///
 /// Create the pipeline in Vulkan's default tessellation domain origin, `UPPER_LEFT`: chain no
 /// `VkPipelineTessellationDomainOriginStateCreateInfo` other than one naming it. The control
@@ -224,14 +241,15 @@ pub struct TessellationState {
     /// instance stride, the factor scale, the patch index buffer's residual bind offset, and
     /// whether the draw binds one; and a sixth, the control-point index buffer's residual bind
     /// offset, for a pipeline with a control-point index type. Under the identity domains the
-    /// control stage binds no buffer and reads the factors through their address: its fields
-    /// (`PushField::TessellationFactorAddress`, and where read the instance stride and the scale)
-    /// are a vertex-stage placement of `PipelineInterface::push` from this offset, and it reads
-    /// no patch index buffer.
+    /// control stage binds no buffer and reads the factors and the indices through their
+    /// addresses: its fields (`PushField::TessellationFactorAddress`,
+    /// `PushField::PatchIndexAddress`, and where read `PushField::ControlPointIndexAddress` or the
+    /// instance stride and the scale) are a vertex-stage placement of `PipelineInterface::push`
+    /// from this offset.
     pub push_offset: u32,
     /// The descriptor's `tessellationControlPointIndexType`: other than `None`, the pipeline
     /// draws indexed patches only (`DrawCall::IndexedPatches`), whose control-point index buffer
-    /// (`SyntheticBinding::ControlPointIndices`) its control stage reads; `None`, plain patches
+    /// (`PushField::ControlPointIndexAddress`) its control stage reads; `None`, plain patches
     /// only.
     pub control_point_index_type: metal::TessellationControlPointIndexType,
 }
@@ -316,7 +334,6 @@ impl GraphicsState {
             alpha_to_one: false,
             rasterizer_discard: false,
             dynamic_states: Vec::new(),
-            input_attachments: Vec::new(),
             max_vertex_amplification_count: 1,
             declares_layer: false,
             tessellation: None,
@@ -332,6 +349,8 @@ impl GraphicsState {
             color_outputs: 0,
             sample_mask: None,
             logic_op: None,
+            max_total_threads_per_object_threadgroup: None,
+            max_total_threads_per_mesh_threadgroup: None,
         }
     }
 
@@ -612,37 +631,5 @@ impl BlendState {
                 vk::BlendFactor::CONSTANT_ALPHA | vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
             )
         })
-    }
-}
-
-/// A framebuffer-fetch input: color attachment `color_index` read as input attachment
-/// `input_attachment_index`. The consumer's render pass provides the self-dependency (or
-/// `dynamicRenderingLocalRead` mapping) that the contract names, and the barriers between draws
-/// it states (`PrecisionNote::UnorderedFetchWithinDraw`). In a pipeline of more than one
-/// sample the attachment is the pass's multisampled one, of `GraphicsState::rasterization_samples`
-/// samples, which the function reads at each invocation's own sample.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct InputAttachmentUse {
-    pub color_index: u32,
-    pub input_attachment_index: u32,
-    /// The numeric type the shader reads.
-    pub format_class: SampledType,
-}
-
-impl InputAttachmentUse {
-    /// Color attachment `color_index` read as input attachment `input_attachment_index`, whose
-    /// sampled type is `format_class`.
-    pub fn new(
-        color_index: u32,
-        input_attachment_index: u32,
-        format_class: SampledType,
-    ) -> InputAttachmentUse {
-        InputAttachmentUse {
-            color_index,
-            input_attachment_index,
-            format_class,
-        }
     }
 }

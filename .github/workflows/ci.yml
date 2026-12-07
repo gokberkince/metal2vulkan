@@ -144,7 +144,8 @@ jobs:
         run: cargo doc --workspace --all-features --no-deps
 
       # The consumer reference of the new API's frozen surface: the library's
-      # rustdoc build, warnings denied, and no link to a hidden item.
+      # rustdoc build, warnings denied, and no link to a hidden item; first, no lab
+      # job id in the prose docs.
       - name: Build the new API's consumer reference (warnings denied)
         run: scripts/api-docs
 
@@ -204,20 +205,21 @@ jobs:
         run: cargo package --workspace --exclude metal2vulkan-validation --exclude metal2vulkan-conformance --exclude metal2vulkan-devtools --exclude metal2vulkan-harness
 
       # With the AIR front end's crate's own tests, and the dev-tools crate's:
-      # its tool runner and L3 checks.
+      # its tool runner and L3 checks. Every suite here runs to its end (--no-fail-fast), so one
+      # red test does not hide the tests after it; the step's verdict is the same.
       - name: Test metal2vulkan
-        run: cargo nextest run -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness --all-features
+        run: cargo nextest run --no-fail-fast -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness --all-features
 
       # GPU-free on every host: tests that open a device compile only under `--cfg m2v_gpu` or
       # `--cfg m2v_cpu_icd`, and no device-opening code runs without one of them.
       - name: Test validation suite
-        run: cargo nextest run -p metal2vulkan-validation --all-features
+        run: cargo nextest run --no-fail-fast -p metal2vulkan-validation --all-features
 
       # The conformance suite's own machinery, with no device: a stub side stands in for a GPU, so
       # the transcript, the comparison, the justification rule, the verdicts, the recordings'
       # staleness and the report are all checked on every host.
       - name: Test the conformance suite
-        run: cargo nextest run -p metal2vulkan-conformance --all-features
+        run: cargo nextest run --no-fail-fast -p metal2vulkan-conformance --all-features
 
       # nextest does not run doctests.
       - name: Doc tests
@@ -277,7 +279,30 @@ jobs:
           cargo nextest archive -p metal2vulkan-validation -p metal2vulkan-runtime --all-features --archive-file "$out/cpu-icd.tar.zst"
           python3 -I scripts/lavapipe-image/only_in.py "$out/cpu-icd.json" "$out/plain-1.json" "$out/plain-2.json" > "$out/device-tests"
           echo "$(wc -l < "$out/device-tests") device tests"
-          scripts/lavapipe-image/lavapipe-image nextest "$out/cpu-icd.tar.zst" "$out/device-tests"
+          scripts/lavapipe-image/lavapipe-image nextest "$out/cpu-icd.tar.zst" "$out/device-tests" --no-fail-fast
+
+      # The runtime's device tests again, the step above's archive, with llvmpipe at 128-bit vectors
+      # (LP_NATIVE_VECTOR_WIDTH=128): the width arm64 lavapipe runs at, where a fragment or compute
+      # subgroup is 4 lanes. The leg's Mesa shader cache is a directory of its own in the workspace:
+      # llvmpipe keys its disk cache without the vector width (Mesa 26.2.4), so a cache it shared
+      # with a 256-bit run would hand a 128-bit shader a 256-bit texture function. vulkaninfo's
+      # device name and subgroup sizes are printed first, and the step fails unless they show 128
+      # bits and subgroups of 4.
+      - name: Test the runtime on the CPU Vulkan ICD at 128-bit vectors (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          out=$RUNNER_TEMP/cpu-icd
+          cache=$PWD/target/mesa-shader-cache-128
+          mkdir -p "$cache"
+          scripts/lavapipe-image/lavapipe-image run --env LP_NATIVE_VECTOR_WIDTH=128 -- vulkaninfo > "$out/vulkaninfo-128.txt"
+          grep -E 'deviceName|subgroupSize|minSubgroupSize|maxSubgroupSize' "$out/vulkaninfo-128.txt" | sort -u
+          grep -q 'deviceName *= llvmpipe .*128 bits' "$out/vulkaninfo-128.txt"
+          grep -Eq 'maxSubgroupSize *= 4$' "$out/vulkaninfo-128.txt"
+          grep '^binary_id(=metal2vulkan-runtime[):]' "$out/device-tests" > "$out/device-tests-runtime"
+          echo "$(wc -l < "$out/device-tests-runtime") runtime device tests at 128-bit vectors"
+          scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
+            --env MESA_SHADER_CACHE_DIR="$cache" "$out/cpu-icd.tar.zst" "$out/device-tests-runtime" --no-fail-fast
 
       # The conformance suite's replay leg on lavapipe, in the image: it reads the committed
       # recordings, runs the runtime side and compares, with no Metal present. Its exit status is 0
@@ -293,6 +318,31 @@ jobs:
           set -euo pipefail
           cargo build -p metal2vulkan-conformance --bin conformance
           scripts/lavapipe-image/lavapipe-image replay target/debug/conformance
+
+      # The runtime's device tests and the conformance replay again on a device without the
+      # attachment feedback loop: lavapipe through a driver shim that leaves the loop's extension
+      # out of its devices' extension lists (crates/metal2vulkan-devtools/examples/
+      # no_feedback_loop_icd.rs), so every pass renders through render pass objects and attachment
+      # reads take their copies, from the archive and the conformance build of the steps above.
+      # The replay's venue names the runtime's form without the loop, which the ledger's rows of
+      # answers only the loop gives do not cover (known-gaps-rt.tsv's header). vulkaninfo is
+      # printed first, and the step fails unless it shows llvmpipe without the extension.
+      - name: Test the runtime without the attachment feedback loop on the CPU Vulkan ICD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          out=$RUNNER_TEMP/cpu-icd
+          cargo build -p metal2vulkan-devtools --example no_feedback_loop_icd
+          manifest=$PWD/target/no-feedback-loop-icd.json
+          printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "%s", "api_version": "1.3.0"}}\n' \
+            "$PWD/target/debug/examples/libno_feedback_loop_icd.so" > "$manifest"
+          shim=(--env VK_DRIVER_FILES="$manifest" --env M2V_SHIM_DRIVER=/usr/lib/libvulkan_lvp.so)
+          scripts/lavapipe-image/lavapipe-image run "${shim[@]}" -- vulkaninfo > "$out/vulkaninfo-shim.txt"
+          grep -E 'deviceName|attachment_feedback_loop' "$out/vulkaninfo-shim.txt" | sort -u
+          grep -q 'deviceName *= llvmpipe' "$out/vulkaninfo-shim.txt"
+          ! grep -q VK_EXT_attachment_feedback_loop_layout "$out/vulkaninfo-shim.txt"
+          scripts/lavapipe-image/lavapipe-image nextest "${shim[@]}" "$out/cpu-icd.tar.zst" "$out/device-tests-runtime" --no-fail-fast
+          scripts/lavapipe-image/lavapipe-image replay "${shim[@]}" target/debug/conformance
 
       # Machine-specific semantic qualification remains explicit. On lavapipe in the image, it
       # executes the owned public cases with the engine, in both robustness legs, against their

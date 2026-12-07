@@ -60,6 +60,9 @@ fn kernel(
     ComputeCase {
         out_of_bounds: Vec::new(),
         creation_bound: crate::budgets::PIPELINE_CREATION_CEILING,
+        stage_input: None,
+        stage_in_region: None,
+        stage_input_locations: BTreeMap::new(),
         entry: entry.into(),
         constants: FunctionConstantValues::defaults(),
         buffers: if out.is_empty() {
@@ -437,6 +440,9 @@ fn a_runtime_sampler_samples_the_bound_texture() {
             mag_filter: SamplerFilter::Nearest,
             mip_filter: SamplerMipFilter::NotMipmapped,
             normalized_coordinates: true,
+            lod_min_clamp: None,
+            lod_max_clamp: None,
+            bind_lod_clamps: None,
         },
     );
     let bitcode = fixture("sampling.ll");

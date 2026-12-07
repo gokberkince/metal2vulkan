@@ -118,10 +118,18 @@ pub(crate) enum Reached<'a> {
     Buffer(Span),
 }
 
-/// 1 for a texture over a buffer in an image of its own that the Shared rules copy, 0 for any
-/// other or none: what an encoder's count of the ones bound takes for a slot.
+/// The images over a buffer of their own that the Shared rules copy among a texture's, its own
+/// and the second plane's of a texture over a surface's two planes (a two-plane YCbCr texture's
+/// chroma plane, or an alpha plane), 0 for none: what an encoder's count of the ones bound takes
+/// for a slot.
 pub(crate) fn copied(texture: Option<&Arc<TextureInner>>) -> u32 {
-    u32::from(texture.is_some_and(|texture| texture.copied_shared()))
+    let Some(texture) = texture else {
+        return 0;
+    };
+    let plane = texture
+        .plane_texture()
+        .is_some_and(|plane| plane.copied_shared());
+    u32::from(texture.copied_shared()) + u32::from(plane)
 }
 
 /// What a segment does to its textures over a buffer in an image of their own. Once it has
@@ -217,7 +225,9 @@ impl Overs {
     /// reaches it) taking back the images a command wrote since of the textures whose bytes meet
     /// its, every one where `unbound` (the command reaches memory through an address outside its
     /// resources). While no image is ahead of its buffer ([`ahead`](Self::ahead)), a buffer
-    /// reached owes nothing.
+    /// reached owes nothing. A texture over a surface's two planes reaches its second plane as
+    /// well: a two-plane YCbCr texture's chroma plane, which commands only read, or an alpha
+    /// plane, which a pass writes as an attachment of its own and so reaches itself.
     pub(crate) fn before<'a>(
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
@@ -225,20 +235,24 @@ impl Overs {
     ) -> Copies {
         let mut copies = Copies::default();
         for (reached, _) in reached {
-            let span = match reached {
-                Reached::Texture(texture) => match self.uses(texture, &mut copies) {
-                    true => continue,
-                    false => match texture.in_place_span() {
-                        Some(span) => span,
-                        None => continue,
-                    },
-                },
-                Reached::Buffer(span) => span,
+            let spans = match reached {
+                Reached::Texture(texture) => {
+                    [Some(texture), texture.plane_texture()].map(|plane| {
+                        let plane = plane?;
+                        match self.uses(plane, &mut copies) {
+                            true => None,
+                            false => plane.in_place_span(),
+                        }
+                    })
+                }
+                Reached::Buffer(span) => [Some(span), None],
             };
-            if self.ahead > 0 {
-                self.backs(&mut copies.back, |used| {
-                    unbound || used.copy.memory.meets(span)
-                });
+            for span in spans.into_iter().flatten() {
+                if self.ahead > 0 {
+                    self.backs(&mut copies.back, |used| {
+                        unbound || used.copy.memory.meets(span)
+                    });
+                }
             }
         }
         if unbound && self.ahead > 0 {
@@ -581,18 +595,18 @@ impl Entry {
 /// A Managed buffer's textures over its device copy in an image of their own (`Entry`), each owing
 /// copies only at Metal's own Managed events, with no tracking of commands:
 ///
-/// - **In** after a didModifyRange over its range: the capture of the range at the next commit
-///   (`crate::capture`) makes it, after its copies into the device copy, in the same command
-///   buffer. And at its making, or where device work wrote the buffer (a binding whose compiled
-///   interface writes it, a blit or fill into it) or another texture over a range that meets its,
-///   from the submission after that work's: the upload that leads the first submission that uses
-///   the texture makes it, taken as that submission goes, as the device's one `VkQueue` runs
-///   submissions in the order they go, so a command buffer of another queue that passes a group
-///   held takes it ahead of the group. A capture over its range settles that copy only for the
-///   command buffers committed at or after the capture, which run behind its copy in; one
-///   committed before it may run first, and takes its own. Both copy from the device copy, never
-///   from the consumer's bytes a second time. Apple GPUs may alias Managed memory; the documented
-///   contract, not one GPU's answer, is the rule here.
+/// - **In** after a didModifyRange over its range: the capture of the range at the first commit
+///   that names the buffer (`crate::capture`) makes it, after its copies into the device copy, in
+///   the same command buffer. And at its making, or where device work wrote the buffer (a binding
+///   whose compiled interface writes it, a blit or fill into it) or another texture over a range
+///   that meets its, from the submission after that work's: the upload that leads the first
+///   submission that uses the texture makes it, taken as that submission goes, as the device's one
+///   `VkQueue` runs submissions in the order they go, so a command buffer of another queue that
+///   passes a group held takes it ahead of the group. A capture over its range settles that copy
+///   only for the command buffers committed at or after the capture, which run behind its copy in;
+///   one committed before it may run first, and takes its own. Both copy from the device copy,
+///   never from the consumer's bytes a second time. Apple GPUs may alias Managed memory; the
+///   documented contract, not one GPU's answer, is the rule here.
 /// - **Back** where device work wrote the texture since the last copy back: before the next
 ///   reader of the device copy (a binding whose interface reads the buffer, a blit from it, a copy
 ///   into another texture over a range that meets its, a synchronize, a capture of a range over
@@ -635,14 +649,17 @@ struct Exported {
 /// commands and the other API, whose writes [`crate::Block::external_writes_done`] announces,
 /// change its bytes. So such a texture is copied in once after each event that changes its bytes,
 /// by the upload that leads the next submission that leans on the leading copy for it, and a
-/// submission that only reads it copies nothing. The events: the texture's making; an acquire or a
-/// zero fill of the block, which go ahead of every command buffer committed after them; and a
-/// submitted command's write of memory its texels lie in, a write through an address once an
-/// address of the block went out (every such texture), or another texture's copy back over those
-/// bytes. An address goes out by a public call alone: [`crate::Buffer::gpu_address`] of a buffer
-/// whose bytes shaders reach in the block, and a texture buffer's storage element at an index over such bytes. A surface's block in the copy form is
-/// the surface's own, so its address goes out only through its buffer
-/// ([`crate::Surface::buffer`]). Within a segment the Shared rules stand.
+/// submission that only reads it copies nothing. The events: the texture's making; the other
+/// API's writes, which `external_writes_done` marks on the host side for every command buffer
+/// committed after the call; a zero fill of the block, which goes ahead of every command buffer
+/// committed after it; and a submitted command's write of memory its texels lie in, a write
+/// through an address once an address of the block went out (every such texture), or another
+/// texture's copy back over those bytes. The acquire and release that hand the block over in each
+/// submission part that uses it (`crate::handed`) change no byte and are no event. An address
+/// goes out by a public call alone: [`crate::Buffer::gpu_address`] of a buffer whose bytes
+/// shaders reach in the block, and a texture buffer's storage element at an index over such
+/// bytes. A surface's block in the copy form is the surface's own, so its address goes out only
+/// through its buffer ([`crate::Surface::buffer`]). Within a segment the Shared rules stand.
 #[derive(Default)]
 pub(crate) struct ExportedOvers {
     entries: Vec<Exported>,
@@ -669,8 +686,9 @@ impl ExportedOvers {
         });
     }
 
-    /// Work ahead of every command buffer numbered `number` or later changed the bytes `range`
-    /// of block `block`: each texture over them owes its copy in.
+    /// An event ahead of every command buffer numbered `number` or later changed the bytes
+    /// `range` of block `block` (a zero fill the upload records, or the other API's writes that
+    /// [`crate::Block::external_writes_done`] marks): each texture over them owes its copy in.
     pub(crate) fn owe(&mut self, block: BlockId, range: (u64, u64), number: u64) {
         let span = Span {
             block,

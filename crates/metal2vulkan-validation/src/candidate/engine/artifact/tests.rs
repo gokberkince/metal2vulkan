@@ -122,7 +122,6 @@ fn the_runtime_sources_are_the_committed_ones() {
         ("metal2vulkan/src/cache/mod.rs", "the `Hash256` re-export device/derive.rs names a profile's fingerprint with, and RUNTIME_VERSION itself, which cannot be among the sources it versions"),
         ("metal2vulkan/src/error/mod.rs", "the error vocabulary: the runtime's code decides which error a run reports, and a record keeps the error as reported"),
         ("metal2vulkan/src/lower/access/imageblock.rs", compile),
-        ("metal2vulkan/src/lower/access/mod.rs", "compile-time translation, reached only from lower/dispatch.rs's kernel plan, which asks `identity` whether the profile takes the identity domains; what it produces is in the pipeline the artifact digests"),
         ("metal2vulkan/src/lower/access/tile.rs", "compile-time translation, reached only from the compile-time parts of mixed runtime files; what it produces is in the pipeline the artifact digests"),
         ("metal2vulkan/src/lower/arith/aggregate.rs", compile),
         // The block decode (`bind/block_decode.rs`) and its exact division
@@ -152,6 +151,7 @@ fn the_runtime_sources_are_the_committed_ones() {
         ("metal2vulkan/src/pipeline/facts.rs", values),
         ("metal2vulkan/src/pipeline/graphics.rs", "the compiled pipeline's value types; the artifact digests their values (the graphics state)"),
         ("metal2vulkan/src/pipeline/interface.rs", values),
+        ("metal2vulkan/src/pipeline/link.rs", "the identity arrays' sizes, which every compiled pipeline's layout carries (the artifact digests it) and device/profile.rs reads to decide whether the device's limits hold the second-plane array; a change to a size is a translation change (SEMANTICS_VERSION) that moves the artifact digests"),
         ("metal2vulkan/src/pipeline/lower_inputs.rs", "the compiled pipeline's value types; the artifact digests their values (the storage image classes)"),
         ("metal2vulkan/src/pipeline/mod.rs", values),
         ("metal2vulkan/src/pipeline/sym.rs", "the compiled pipeline's value types; the artifact digests their values (slots, push fields, handle classes)"),

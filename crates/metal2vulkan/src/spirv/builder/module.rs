@@ -177,8 +177,8 @@ pub enum QuantizeForm {
     /// below the smallest normal half may be a zero.
     #[default]
     Device,
-    /// No quantize: `OpFConvert` to a 16-bit float and back, on a profile with `shaderFloat16`
-    /// whose float controls do not make the conversion Metal's.
+    /// No quantize: `OpFConvert` to a 16-bit float and back, each decorated `NoContraction`, on a
+    /// profile with `shaderFloat16` whose float controls do not make the conversion Metal's.
     Converted,
     /// No quantize: `OpFConvert` to a 16-bit float and back, each decorated `NoContraction`, in
     /// an entry that declares `RoundingModeRTE`, `DenormPreserve` and `SignedZeroInfNanPreserve`
@@ -539,8 +539,9 @@ impl ModuleBuilder {
             }
             other => return Err(BuildError::Global(GlobalRule::ResourceClass(other))),
         };
-        // An input attachment is exactly one `SubpassData` image, which serialization decorates
-        // with its `InputAttachmentIndex`.
+        // No resource is a combined image sampler: every texture and sampler is an element of a
+        // set-1 array. An input attachment is exactly an input attachment binding's
+        // (`ResourceKind::InputAttachment`), which framebuffer fetch reads in place.
         let subpass = matches!(
             self.types.get(ty)?,
             Type::Image(ImageType {
@@ -548,35 +549,12 @@ impl ModuleBuilder {
                 ..
             })
         );
-        let ok = ok && subpass == matches!(sym.kind, ResourceKind::InputAttachment(_));
-        // A combined image sampler is exactly one `OpTypeSampledImage`: a texture and sampler's.
-        let combined = matches!(self.types.get(ty)?, Type::SampledImage { .. });
-        let ok = ok && combined == matches!(sym.kind, ResourceKind::CombinedTextureSampler(_));
+        let ok = ok
+            && !matches!(self.types.get(ty)?, Type::SampledImage { .. })
+            && subpass == matches!(sym.kind, ResourceKind::InputAttachment(_));
         // An acceleration structure binding is exactly one acceleration structure.
         let accel = matches!(self.types.get(ty)?, Type::AccelerationStructure);
         let ok = ok && accel == matches!(sym.kind, ResourceKind::AccelerationStructure(_));
-        // A separate texture is one sampled image of a sampled shape, and a separate sampler one
-        // sampler.
-        let ok = ok
-            && match sym.kind {
-                ResourceKind::SeparateTexture(_) => matches!(
-                    self.types.get(ty)?,
-                    Type::Image(ImageType {
-                        usage: ImageUsage::Sampled,
-                        dim,
-                        ..
-                    }) if !matches!(dim, Dim::Buffer | Dim::SubpassData)
-                ),
-                ResourceKind::SeparateSampler(_) => matches!(self.types.get(ty)?, Type::Sampler),
-                // A constexpr sampler array is exactly a sized array of samplers.
-                ResourceKind::SamplerArray { .. } => match self.types.get(ty)? {
-                    Type::Array {
-                        elem, stride: None, ..
-                    } => matches!(self.types.get(*elem)?, Type::Sampler),
-                    _ => false,
-                },
-                _ => true,
-            };
         if !ok {
             return Err(BuildError::Global(GlobalRule::ResourceType));
         }

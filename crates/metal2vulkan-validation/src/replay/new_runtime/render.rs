@@ -7,10 +7,9 @@
 //! resolve texture or visibility result buffer) or that it answers with a typed gap (`encoders`;
 //! a layered pass, `renderTargetArrayLength` 2 or more, plays as the runtime's descriptor holds
 //! it); a draw whose pipeline state, or a buffer or texture bound to either stage, is a skipped
-//! object (`draws`); and a render command the runtime answers with a
-//! typed gap, a draw it does not build and a visibility result mode in an `Accumulate` pass among
-//! them, or a visibility result mode it refuses as Metal's validation does (`render_commands`, by
-//! the gap, or `Refused(KIND)` by the refusal's kind, with the first frame and call of each),
+//! object (`draws`); and a render command the runtime answers with a typed gap, a draw it does
+//! not build among them, or a visibility result mode it refuses as Metal's validation does
+//! (`render_commands`, by the gap, or `Refused(KIND)` by the refusal's kind, with the first frame and call of each),
 //! `setTessellationFactorScale:` at a scale other than Metal's 1 among them
 //! (`TessellationFactorScale`, `factor_scale`).
 //!
@@ -91,18 +90,29 @@ const OWN: usize = usize::MAX;
 /// each by its attachment (the colors' indices, then the depth and stencil attachments') or
 /// [`OWN`], and its key. The runtime makes an encoder of it only where there are none. Each
 /// attachment's texture as the stream names it, by attachment, for the surfaces' shapes a pass
-/// writes (`surfaces`).
+/// writes (`surfaces`); and its resolve textures and visibility result buffer as the stream names
+/// them, which an encoder of it names with the attachments' textures (`second`).
 #[derive(Default)]
 pub(super) struct Pass {
     descriptor: rt::RenderPassDescriptor,
     unheld: HashSet<(usize, &'static str)>,
     textures: HashMap<usize, u64>,
+    resolves: HashMap<usize, u64>,
+    visibility: Option<u64>,
 }
 
 impl Pass {
     /// Its attachments' textures, as the stream names them.
     pub(super) fn textures(&self) -> impl Iterator<Item = u64> + '_ {
         self.textures.values().copied()
+    }
+
+    /// Every object an encoder of it names, as the stream names them: its attachments' and
+    /// resolve textures and its visibility result buffer.
+    pub(super) fn named(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.textures.values().chain(self.resolves.values()))
+            .copied()
+            .chain(self.visibility)
     }
 
     /// Records that property `key` of attachment `at` is set to a value the runtime's descriptor
@@ -445,7 +455,8 @@ impl NewRuntime {
         };
         // A skipped resolve texture is held as none, and the pass marked as one the runtime does
         // not build while the attachment names it.
-        let (resolve_texture, resolve_skipped) = match f.set_object("resolveTexture")? {
+        let recorded_resolve = f.set_object("resolveTexture")?;
+        let (resolve_texture, resolve_skipped) = match recorded_resolve {
             Some(Some(id)) if self.skipped(id) => (Some(None), Some(true)),
             Some(Some(id)) => (Some(Some(self.texture_of(call, id)?)), Some(false)),
             Some(None) => (Some(None), Some(false)),
@@ -477,6 +488,11 @@ impl NewRuntime {
         match recorded {
             Some(Some(id)) => pass.textures.insert(at, id),
             Some(None) => pass.textures.remove(&at),
+            None => None,
+        };
+        match recorded_resolve {
+            Some(Some(id)) => pass.resolves.insert(at, id),
+            Some(None) => pass.resolves.remove(&at),
             None => None,
         };
         if let Some(skipped) = skipped {
@@ -511,7 +527,8 @@ impl NewRuntime {
                     .transpose()?;
                 // A skipped buffer is held as none, and the pass marked as one the runtime does
                 // not build while the descriptor names it.
-                let (visibility, skipped) = match f.set_object("visibilityResultBuffer")? {
+                let recorded_visibility = f.set_object("visibilityResultBuffer")?;
+                let (visibility, skipped) = match recorded_visibility {
                     Some(Some(id)) if self.skipped(id) => (Some(None), true),
                     Some(Some(id)) => (Some(Some(self.buffer_of(call, id)?)), false),
                     Some(None) => (Some(None), false),
@@ -528,6 +545,9 @@ impl NewRuntime {
                 let width = f.count("renderTargetWidth")?;
                 let height = f.count("renderTargetHeight")?;
                 let pass = self.pass(call.receiver);
+                if let Some(recorded) = recorded_visibility {
+                    pass.visibility = recorded;
+                }
                 if let Some(visibility) = visibility {
                     pass.hold(OWN, "visibilityResultBuffer", !skipped);
                     pass.descriptor.visibility_result_buffer = visibility;
@@ -948,6 +968,39 @@ impl NewRuntime {
                     base_instance,
                 )
             }
+            "drawPrimitives:indirectBuffer:indirectBufferOffset:" => {
+                let kind = metal(call, uint(call, 0)?)?;
+                // The indirect buffer is always named.
+                let Some([Some((arguments, offset))]) =
+                    self.draw_buffers(id, call, [buffer_at(call, 1)?])?
+                else {
+                    return Ok(());
+                };
+                (self.render(id).encoder).draw_primitives_indirect(kind, &arguments, offset)
+            }
+            "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:\
+             indirectBufferOffset:" => {
+                let kind = metal(call, uint(call, 0)?)?;
+                let index_type = metal(call, uint(call, 1)?)?;
+                let named = [buffer_at(call, 2)?, buffer_at(call, 4)?];
+                // The index buffer and the indirect buffer are always named.
+                let Some([Some((buffer, at)), Some((arguments, offset))]) =
+                    self.draw_buffers(id, call, named)?
+                else {
+                    return Ok(());
+                };
+                let indices = rt::IndexBuffer {
+                    buffer: &buffer,
+                    offset: at,
+                    index_type,
+                };
+                (self.render(id).encoder).draw_indexed_primitives_indirect(
+                    kind,
+                    indices,
+                    &arguments,
+                    offset,
+                )
+            }
             "setTessellationFactorBuffer:offset:instanceStride:" => {
                 let (offset, stride) = (uint(call, 1)?, uint(call, 2)?);
                 let Some(buffer) = self.bound(call, arg(call, 0)?, FACTORS, Self::buffer_of)?
@@ -963,32 +1016,80 @@ impl NewRuntime {
             "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:\
              instanceCount:baseInstance:" => {
                 let (points, start, count) = (index(call, 0)?, index(call, 1)?, index(call, 2)?);
-                let indices = match arg(call, 3)? {
-                    Value::Nil => None,
-                    _ => Some((Self::id(call, 3)?, uint(call, 4)?)),
-                };
+                let named = [patch_indices(call, 3)?];
                 let (instances, base_instance) = (index(call, 5)?, index(call, 6)?);
-                if indices.is_some_and(|(buffer, _)| self.skipped(buffer)) {
-                    self.skips.draws += 1;
+                let Some([patches]) = self.patch_draw(id, call, named)? else {
                     return Ok(());
-                }
-                let indices = match indices {
-                    Some((buffer, offset)) => Some((self.buffer_of(call, buffer)?, offset)),
-                    None => None,
                 };
-                if self.draw_skipped(id) {
-                    return Ok(());
-                }
-                if self.render(id).unrecorded_tessellation {
-                    self.unrecorded_tessellation.patch_draws += 1;
-                }
                 (self.render(id).encoder).draw_patches(
                     points,
                     start,
                     count,
-                    indices.as_ref().map(|(buffer, offset)| (buffer, *offset)),
+                    at_offset(&patches),
                     instances,
                     base_instance,
+                )
+            }
+            "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:\
+             indirectBufferOffset:" => {
+                let points = index(call, 0)?;
+                let named = [patch_indices(call, 1)?, buffer_at(call, 3)?];
+                // The indirect buffer is always named.
+                let Some([patches, Some((arguments, offset))]) =
+                    self.patch_draw(id, call, named)?
+                else {
+                    return Ok(());
+                };
+                (self.render(id).encoder).draw_patches_indirect(
+                    points,
+                    at_offset(&patches),
+                    &arguments,
+                    offset,
+                )
+            }
+            "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:\
+             controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:" => {
+                let (points, start, count) = (index(call, 0)?, index(call, 1)?, index(call, 2)?);
+                let named = [patch_indices(call, 3)?, buffer_at(call, 5)?];
+                let (instances, base_instance) = (index(call, 7)?, index(call, 8)?);
+                // The control-point index buffer is always named.
+                let Some([patches, Some((control_points, offset))]) =
+                    self.patch_draw(id, call, named)?
+                else {
+                    return Ok(());
+                };
+                let indices = rt::PatchIndexBuffers {
+                    patches: at_offset(&patches),
+                    control_points: (&control_points, offset),
+                };
+                (self.render(id).encoder).draw_indexed_patches(
+                    points,
+                    start,
+                    count,
+                    indices,
+                    instances,
+                    base_instance,
+                )
+            }
+            "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:\
+             controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:" => {
+                let points = index(call, 0)?;
+                let named = [patch_indices(call, 1)?, buffer_at(call, 3)?, buffer_at(call, 5)?];
+                // The control-point index buffer and the indirect buffer are always named.
+                let Some([patches, Some((control_points, at)), Some((arguments, offset))]) =
+                    self.patch_draw(id, call, named)?
+                else {
+                    return Ok(());
+                };
+                let indices = rt::PatchIndexBuffers {
+                    patches: at_offset(&patches),
+                    control_points: (&control_points, at),
+                };
+                (self.render(id).encoder).draw_indexed_patches_indirect(
+                    points,
+                    indices,
+                    &arguments,
+                    offset,
                 )
             }
             "updateFence:afterStages:" => {
@@ -1121,6 +1222,47 @@ impl NewRuntime {
         skipped
     }
 
+    /// The buffers a draw of the render encoder `id` names, each `(object, offset)` where the
+    /// call names one, as the runtime's buffers at those offsets; `None` where the draw is
+    /// skipped and counted, as one of them, its state or an object bound to the encoder is a
+    /// skipped object ([`Self::draw_skipped`]).
+    fn draw_buffers<const N: usize>(
+        &mut self,
+        id: u64,
+        call: &Call,
+        named: [Option<(u64, u64)>; N],
+    ) -> Result<Option<[AtOffset; N]>, PlayError> {
+        if (named.iter().flatten()).any(|&(buffer, _)| self.skipped(buffer)) {
+            self.skips.draws += 1;
+            return Ok(None);
+        }
+        let mut buffers = [const { None }; N];
+        for (buffer, named) in buffers.iter_mut().zip(named) {
+            if let Some((object, offset)) = named {
+                *buffer = Some((self.buffer_of(call, object)?, offset));
+            }
+        }
+        if self.draw_skipped(id) {
+            return Ok(None);
+        }
+        Ok(Some(buffers))
+    }
+
+    /// [`Self::draw_buffers`] of a patch draw, which is counted where it plays through a state
+    /// whose record lacks the tessellation key.
+    fn patch_draw<const N: usize>(
+        &mut self,
+        id: u64,
+        call: &Call,
+        named: [Option<(u64, u64)>; N],
+    ) -> Result<Option<[AtOffset; N]>, PlayError> {
+        let buffers = self.draw_buffers(id, call, named)?;
+        if buffers.is_some() && self.render(id).unrecorded_tessellation {
+            self.unrecorded_tessellation.patch_draws += 1;
+        }
+        Ok(buffers)
+    }
+
     /// Binds `sampler` at `slot` of the stage `fragment` names, with the LOD clamps `clamps` where
     /// the call states them.
     fn bind_sampler(
@@ -1156,6 +1298,27 @@ impl NewRuntime {
             other => Err(refuse(call, format!("{other} is no sampler state"))),
         }
     }
+}
+
+/// A buffer argument at `at` and its offset at `at + 1`, `(object, offset)`.
+fn buffer_at(call: &Call, at: usize) -> Result<Option<(u64, u64)>, PlayError> {
+    Ok(Some((NewRuntime::id(call, at)?, uint(call, at + 1)?)))
+}
+
+/// A patch draw's patch index buffer at `at` and its offset at `at + 1`: none where it is nil.
+fn patch_indices(call: &Call, at: usize) -> Result<Option<(u64, u64)>, PlayError> {
+    match arg(call, at)? {
+        Value::Nil => Ok(None),
+        _ => buffer_at(call, at),
+    }
+}
+
+/// A buffer a draw names, as the runtime's, at its offset; none where the draw names none.
+type AtOffset = Option<(rt::Buffer, u64)>;
+
+/// A buffer at its offset, as the runtime's draws take it.
+fn at_offset(buffer: &AtOffset) -> Option<(&rt::Buffer, u64)> {
+    buffer.as_ref().map(|(buffer, offset)| (buffer, *offset))
 }
 
 /// A LOD clamp argument, a number.

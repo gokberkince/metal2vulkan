@@ -58,12 +58,27 @@ order, and a lower one never overrides a higher one.
    limit and memory-type queries. Product code holds no vendor, device or driver ID, and no
    runtime policy switch. A test enforces this for `metal2vulkan-runtime`. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for thirteen only: 16-bit floats, storage-image reads without a format, 64-bit
+   second form, for fifteen only: 16-bit floats, storage-image reads without a format, 64-bit
    atomics, 64-bit floats, SIMD groups (the subgroup size range with its stages and operations,
    and maximal reconvergence), unified memory (decided by
    Vulkan's physical device type alone: one copy of a Managed buffer on an integrated or CPU
-   device, two elsewhere), the attachment feedback loop (a device without it reads a render
-   target through a counted copy of that target, recorded as a known gap), run-time texel
+   device, two elsewhere; a texture over a host-pointer import in place on an integrated or
+   CPU device, after one counted copy pair at its making, and through its per-use counted copy
+   elsewhere; and a Shared heap's image texture in its heap on an integrated or CPU device, and
+   elsewhere an optimal image of its own in device memory, its heap range left unused, whose
+   device memory beside the heap's block is recorded as a known gap), the attachment feedback
+   loop (a device without it renders every pass through a render pass object of one subpass, of
+   one of two forms: where each colour attachment the pass attaches below 4 takes the input
+   attachment usage, the subpass takes each as the input attachment of its own index too, in the
+   general layout, with a by-region dependency of the subpass on itself, and a draw reads such a
+   colour at its own pixel in place; else the subpass takes no input attachment; each render
+   pipeline content makes its pipelines against the render pass objects of both forms of its
+   attachments' formats and samples, and a content that reads a colour in place is translated a
+   second time for the second form; the render pass objects' encoding cost, each content's second
+   pipeline and the second translation are recorded as a known gap; such a device, in a pass of
+   the second form or for a read not at the fragment's own pixel, and on every device a
+   Direct3D 11 plane, whose image takes only its texture's bind-flag usage, reads a render target
+   through a counted copy of that target, recorded as a known gap), run-time texel
    offsets (a device with the maintenance8 feature takes a run-time texel offset as the sampling
    or read instruction's own operand; a device without it branches over the offset's values, and
    that branch's compile time is recorded as a known gap), the push window (the device's
@@ -93,7 +108,31 @@ order, and a lower one never overrides a higher one.
    not one (another colour, a depth or stencil, a resolve) renders it through an optimal image of
    the runtime's with a counted copy into the plane at the pass's end and, where its load action
    is Load, a counted copy in at its begin; those copies and that image's memory are recorded as a
-   known gap), and Shared memory's host coherence (decided by the host-coherent flag of the memory type
+   known gap), texture buffer formats (ruled 12-02; for each format, does the device serve it
+   natively for every access a texture buffer makes, as a uniform texel buffer, as a storage texel
+   buffer, and as a storage write without a format, and, for a texture buffer made with both
+   shader read and shader write usage, as a storage read without a format? A device that does
+   makes a texture buffer of it the format's own view; where any of those is missing, that
+   format's texture buffer of that usage is held as words, an `R32_UINT` view whose texels shaders
+   convert, one answer per format and usage per device; on a device that holds any format so, a
+   stage that reaches a texture buffer declares a stage constant, false by default, under which
+   every word arm is dead code at pipeline creation, and each of its `VkPipeline`s has a words twin
+   specialized with it true, made in the same make, which a draw or dispatch runs where a texture
+   buffer held as words is bound at a slot its stage reaches or, for a stage that reaches one
+   through a handle, while one lives on the device; the twins' second compile and memory, and the
+   words' cost, 7.3 times the own view's GPU time for an `R8Unorm` texture buffer written on an
+   RTX 3090, are recorded as a known gap), word attachments (ruled 12-06; a device whose format
+   query samples a format with a word layout, `RGB9E5Float`, a packed 16-bit format or a one- or
+   two-channel 8-bit sRGB format, but offers no colour attachment of it, and renders the word's
+   unsigned integer format, renders a single-sample render target of it through a view of its word:
+   every single-sample texture of the format whose usage has render target, unknown usage included,
+   is an image of the word's format listing its own, made with mutable format, whose views of its
+   own format take only the usage that format holds, and a pass clears the word to Metal's clear,
+   an 8-bit sRGB format's to the codes of the sRGB transfer in `f64`; a device that renders the
+   format renders it in its own; the mutable flag's cost on such a texture's sampled reads,
+   unmeasured, and the sRGB clear's codes, which Metal's twelve-bit table may store otherwise, are
+   recorded as a known gap), and Shared memory's host
+   coherence (decided by the host-coherent flag of the memory type
    Shared takes, the first host-visible, host-cached type a buffer can use, a host-coherent one
    first: a device whose type has it makes no flush or invalidate call; on a device whose type is
    the cached type without coherence, the Shared memory a submission's command buffers and Managed
@@ -107,10 +146,14 @@ order, and a lower one never overrides a higher one.
 3. **Native-like speed.** Structure decides speed: driver-owned memory, optimal images in real
    layouts, direct addresses (for a compute function's buffer arguments, bound buffers where
    rule 2's query takes them), nothing copied that Metal would not copy. Optimal images have two
-   exceptions. A texture over a Shared buffer: a linear image on that buffer's memory, in the
-   device's own layout, created so its first use keeps the bytes, with the alignment the guest
-   reads from Metal's minimum linear texture alignment, and where a format query offers no linear
-   image for the format and usage, a counted copy at commit. A plane texture of an exported
+   exceptions. A texture over a buffer, of any storage mode: a linear image on that buffer's
+   memory (a Managed buffer's device copy, where it has one), in the device's own layout, created
+   so its first use keeps the bytes, and where that memory is a
+   host-pointer import on an integrated or CPU device (rule 2's unified memory), whose images
+   must start undefined, a counted copy pair at the texture's making restores the bytes,
+   with the alignment the guest reads from Metal's minimum linear texture alignment, and where a
+   format query offers no linear image for the format and usage, a counted copy at commit. A
+   plane texture of an exported
    surface: a linear image on the surface's own exported memory, at the pitch and plane starts the
    surface's export states, and where the device offers no such image or cannot meet the layout
    the consumer asked for, the copy form of the same call, counted and recorded as a known gap.
@@ -153,9 +196,13 @@ as a known gap.
 
 - **Structure over names.** Decide lowering from IR structure (types, address spaces, access
   chains, AIR's metadata ABI), never from a function, type, variable or shader name. Dispatching on
-  the stable `air.*` and `llvm.*` intrinsic families is allowed; prefer a structural test when one
-  exists. A name-keyed branch that passes one shader while failing identically shaped others is a
-  defect. No behavior keyed to an app, a shader hash or a corpus census.
+  the stable `air.*` and `llvm.*` intrinsic families is allowed; the same holds for the bodiless
+  runtime-library routines Metal's compiler links by symbol (the `___metal_*` maths routines and
+  the `__tensorops_impl_*` family), where the declaration has no body and the symbol is the only
+  thing that says what the routine is; an unknown member of such a family is a typed refusal.
+  Prefer a structural test when one exists. A name-keyed branch that passes one shader while
+  failing identically shaped others is a defect. No behavior keyed to an app, a shader hash or a
+  corpus census.
 - **Honest FALLBACK.** Unsupported input returns a typed `Err` (the command line prints
   `FALLBACK`). Never emit wrong-but-valid SPIR-V to silence a gate.
 - **Scope.** The runtime has a floor: one Vulkan version plus a fixed extension list
@@ -325,7 +372,8 @@ cargo test --workspace --all-features --doc
   clippy (all features, each feature alone, `--cfg m2v_gpu`), Rustdoc, the API reference check
   (`scripts/api-docs`), packaging, the suites, doctests, and on Linux clippy of the published
   crates and devtools for `x86_64-pc-windows-gnullvm` and `x86_64-pc-windows-msvc`, the device
-  tests and public case qualification on lavapipe.
+  tests (the runtime's twice: at lavapipe's own width, and at 128-bit vectors, subgroups of 4, with
+  a Mesa shader cache of their own) and public case qualification on lavapipe.
 - On Linux, CI's steps that execute on a device (the `m2v_cpu_icd` device tests, the conformance
   replay and public case qualification) run on lavapipe in the image `scripts/lavapipe-image`
   builds from `scripts/lavapipe-image/pin` (the Arch Linux bootstrap tarball's sha256, one Arch

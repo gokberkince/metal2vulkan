@@ -41,6 +41,10 @@ struct StubSide {
     /// The device name the side's venue answers, so a test can hold a venue-scoped ledger row
     /// against one venue and not another.
     device: &'static str,
+    /// The macOS release and build the side stands for (`Side::macos_release`): the oracle's,
+    /// so record mode's logic runs on any Mac, where a test does not move it (`on_release`).
+    #[cfg(target_os = "macos")]
+    release: (&'static str, &'static str),
     made: u32,
 }
 
@@ -52,8 +56,20 @@ impl StubSide {
             notices: Vec::new(),
             refuse: Vec::new(),
             device: "stub",
+            #[cfg(target_os = "macos")]
+            release: (
+                crate::recording::ORACLE_OS_VERSION,
+                crate::recording::ORACLE_OS_BUILD,
+            ),
             made: 0,
         }
+    }
+
+    /// The same side on another macOS release and build.
+    #[cfg(target_os = "macos")]
+    fn on_release(mut self, version: &'static str, build: &'static str) -> Self {
+        self.release = (version, build);
+        self
     }
 
     /// The same side on a venue of another name.
@@ -89,6 +105,11 @@ impl StubSide {
 impl Side for StubSide {
     fn venue(&self) -> Venue {
         venue_named(self.device)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_release(&self) -> (String, String) {
+        (self.release.0.to_owned(), self.release.1.to_owned())
     }
 
     fn library(&mut self, _source: &ShaderSource<'_>) -> Answer<Handle> {
@@ -1028,6 +1049,16 @@ fn one_word_moving_names_its_row_and_index() {
     let printed = replayed.verdict.to_string();
     assert!(printed.contains("row 1"), "{printed}");
     assert!(printed.contains("Metal 3"), "{printed}");
+}
+
+/// Each kind is one precision note's: [`Degradation::note`] takes
+/// [`Degradation::from_precision_note`] back, so a kind's code is its note's
+/// (`PrecisionNote::code`).
+#[test]
+fn every_kind_is_its_notes_kind() {
+    for &kind in Degradation::ALL {
+        assert_eq!(Degradation::from_precision_note(kind.note()), kind);
+    }
 }
 
 /// Every kind a case can name is a precision note's: `docs/API.md` section 9, the catalogue of
@@ -2367,6 +2398,36 @@ fn record_mode_counts_the_outcomes_it_saw_with_their_runs() {
     }
 }
 
+/// Record mode refuses to take an answer on a Mac that is not the oracle the suite names, naming
+/// both, and the host it holds is the side's (`Side::macos_release`): Metal's side reads this
+/// host's, and the stub states the oracle's but here, so the record-mode tests above check record
+/// mode's logic on any Mac, the CI runner's macOS among them.
+#[cfg(target_os = "macos")]
+#[test]
+fn record_mode_refuses_a_host_that_is_not_the_oracle() {
+    use crate::recording::{ORACLE_CHIP, ORACLE_OS_BUILD, ORACLE_OS_VERSION};
+    let case = WordsCase::new("words", 2);
+    let mut moved = StubSide::new(words(&[1, 2])).on_release("26.7.2", "25G332");
+    let error = record(&case, &mut moved, 1, Validated::Ran).unwrap_err();
+    assert_eq!(
+        error,
+        RecordError::HostMoved {
+            found: "macOS 26.7.2 (25G332)".to_owned(),
+            named: format!("{ORACLE_CHIP} on macOS {ORACLE_OS_VERSION} ({ORACLE_OS_BUILD})"),
+        }
+    );
+    assert!(
+        format!("{error}").contains("re-record every case"),
+        "{error}"
+    );
+    // The oracle's release on another build is moved too: a recording is keyed by both.
+    let mut rebuilt = StubSide::new(words(&[1, 2])).on_release(ORACLE_OS_VERSION, "26A999");
+    assert!(matches!(
+        record(&case, &mut rebuilt, 1, Validated::Ran),
+        Err(RecordError::HostMoved { .. })
+    ));
+}
+
 #[test]
 fn a_set_diff_prints_what_is_missing_and_what_is_extra() {
     let metal = Transcript::new(vec![Node::leaf(
@@ -2896,10 +2957,16 @@ fn a_carried_answer_taken_on_another_chip_names_it() {
     // - `sample-positions-fewer-*`: the M4's coverage for fewer custom sample positions than the
     //   pass's samples, which stays carried because one position **past** the pass's samples is
     //   measured to end Metal's process, so a record run may not walk that family.
-    const KNOWN: [&str; 3] = [
+    // - `managed-named-*`: an AMD Radeon Pro 5300M's answer for which commit takes a Managed
+    //   buffer's named range to its second copy, which the oracle, keeping one copy, cannot give.
+    // - `sample-positions-8x-*`: the 5300M's resolved texels of the sample positions family's pass
+    //   at 8 samples, which the oracle, rendering no 8 samples, cannot give.
+    const KNOWN: [&str; 5] = [
         "texture-fills-",
         crate::cases::compute_threadgroups::PAST_METALS_LIMIT,
         "sample-positions-fewer-",
+        "managed-named-",
+        "sample-positions-8x-",
     ];
     for family in KNOWN {
         assert!(
@@ -3182,7 +3249,8 @@ fn a_site_only_metal_reached_after_a_refusal_is_that_refusal_s() {
 /// reading `Scheduled`.** The case names the accepted difference that the runtime schedules a
 /// command buffer once its submit thread is free ([`Justification::AcceptedDifference`]): a
 /// waiting command buffer still `Committed` with no handler run, where Metal had scheduled it, is
-/// no divergence. It names the one that the runtime schedules a shared event's waiter as it is
+/// no divergence, nor is either row's signalling command buffer still `Committed` when the waiting
+/// one was read. It names the one that the runtime schedules a shared event's waiter as it is
 /// submitted: such a waiter `Scheduled` with its handler run, where Metal held it at `Committed`,
 /// is none either. A status other than the two is a row.
 #[test]
@@ -3191,7 +3259,7 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
         .find(|case| case.name() == crate::cases::event_orders::WAIT_BEHIND_A_RUNNING_SIGNAL)
         .expect("the running-signal case");
     let allowances = case.allowances();
-    let row = |name: &str, status: &str, handlers: Value| {
+    let row = |name: &str, status: &str, handlers: Value, signaller: &str| {
         Node::branch(
             name,
             vec![
@@ -3203,19 +3271,30 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
                     "waiting/handlers-while-the-signaller-runs",
                     Observed::value(handlers),
                 ),
+                Node::leaf(
+                    "signalling/status-when-the-waiting-one-was-read",
+                    Observed::value(Value::unit_variant(signaller)),
+                ),
             ],
         )
     };
     let scheduled = || Value::Lines(vec!["scheduled".to_owned()]);
     let none = || Value::Nothing(Negative::RanNothing);
-    let transcript = |event: (&str, Value), shared: (&str, Value)| {
+    let transcript = |event: (&str, Value, &str), shared: (&str, Value, &str)| {
         Transcript::new(vec![
-            row("order/event", event.0, event.1),
-            row("order/shared-event", shared.0, shared.1),
+            row("order/event", event.0, event.1, event.2),
+            row("order/shared-event", shared.0, shared.1, shared.2),
         ])
     };
-    let metal = transcript(("Scheduled", scheduled()), ("Committed", none()));
-    let ours = transcript(("Committed", none()), ("Committed", none()));
+    let metal = transcript(
+        ("Scheduled", scheduled(), "Scheduled"),
+        ("Committed", none(), "Scheduled"),
+    );
+    // Both signallers not yet reached by the submit thread when the waiting ones were read.
+    let ours = transcript(
+        ("Committed", none(), "Committed"),
+        ("Committed", none(), "Committed"),
+    );
     // The divergences' paths, sorted: the handlers' site ahead of the status's.
     let paths = |found: &crate::compare::Comparison| -> Vec<String> {
         let mut paths: Vec<String> = found.divergences.iter().map(|at| at.path.clone()).collect();
@@ -3232,12 +3311,18 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
     assert!(found.bad_allowances.is_empty(), "{found:?}");
 
     // The shared event's waiter scheduled as it was submitted, its handler run.
-    let shared = transcript(("Scheduled", scheduled()), ("Scheduled", scheduled()));
+    let shared = transcript(
+        ("Scheduled", scheduled(), "Scheduled"),
+        ("Scheduled", scheduled(), "Scheduled"),
+    );
     let found = compare(&metal, &shared, &allowances, rt);
     assert!(found.divergences.is_empty(), "{found:?}");
     assert!(found.bad_allowances.is_empty(), "{found:?}");
     // Its status other than the two is a row.
-    let completed = transcript(("Scheduled", scheduled()), ("Completed", scheduled()));
+    let completed = transcript(
+        ("Scheduled", scheduled(), "Scheduled"),
+        ("Completed", scheduled(), "Scheduled"),
+    );
     let found = compare(&metal, &completed, &allowances, rt);
     assert_eq!(
         paths(&found),
@@ -3245,10 +3330,26 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
         "{found:?}"
     );
 
-    // Nor is a status other than `Committed` or `Scheduled`.
-    let completed = transcript(("Completed", scheduled()), ("Committed", none()));
+    // Nor is a status other than `Committed` or `Scheduled`, the waiting one's or a signaller's.
+    let completed = transcript(
+        ("Completed", scheduled(), "Scheduled"),
+        ("Committed", none(), "Scheduled"),
+    );
     let found = compare(&metal, &completed, &allowances, rt);
     assert_eq!(paths(&found), event_sites[1..], "{found:?}");
+    let ended = transcript(
+        ("Scheduled", scheduled(), "Completed"),
+        ("Committed", none(), "Completed"),
+    );
+    let found = compare(&metal, &ended, &allowances, rt);
+    assert_eq!(
+        paths(&found),
+        [
+            "case/order/event/signalling/status-when-the-waiting-one-was-read",
+            "case/order/shared-event/signalling/status-when-the-waiting-one-was-read"
+        ],
+        "{found:?}"
+    );
 
     // A slug `docs/API.md` does not hold fails the case.
     let unknown = vec![Allowance::new(
@@ -3796,6 +3897,38 @@ fn a_cpu_venue_is_told_apart_by_its_hosts_vector_set() {
     assert!(host.starts_with(arch), "{host}");
 }
 
+/// A runtime venue names the runtime's form before its driver (`rt_side::runtime_form`): a row of
+/// an answer only the attachment feedback loop gives, named `metal2vulkan-runtime on <driver>`,
+/// covers the device with the loop and not the same device without it, where a case whose
+/// translation needs the loop lacks the feature; a row naming the device covers both.
+#[test]
+fn a_row_of_the_loops_answer_covers_the_device_with_the_loop_alone() {
+    use crate::known_gaps::{Expects, KnownGap};
+    let venue = |looped| Venue {
+        device: "llvmpipe (LLVM 23.1.1, 256 bits)".to_owned(),
+        driver: format!(
+            "{} on llvmpipe Mesa 26.2.4",
+            crate::rt_side::runtime_form(looped)
+        ),
+        api: "1.4".to_owned(),
+        lossless_compression: false,
+        host: Some("x86-64 AVX2".to_owned()),
+    };
+    let row = |venue: &str| KnownGap {
+        case: "xr-fetch-planes-draw-half".to_owned(),
+        venue: venue.to_owned(),
+        expects: Expects::Divergent,
+        site: "case/reads".to_owned(),
+        answer: "21678 elements differ (F32)".to_owned(),
+        waiting_on: "the loop's answer".to_owned(),
+    };
+    let looped = row("metal2vulkan-runtime on llvmpipe");
+    assert!(looped.covers_venue(&venue(true)), "{}", venue(true));
+    assert!(!looped.covers_venue(&venue(false)), "{}", venue(false));
+    let device = row("llvmpipe");
+    assert!(device.covers_venue(&venue(true)) && device.covers_venue(&venue(false)));
+}
+
 /// A refused row covers the refusal it names and no other: the same case refused at the same site
 /// for another reason is a new gap, and the row's own refusal is no longer held, so a listed
 /// refusal never stands for a different one.
@@ -4113,6 +4246,87 @@ fn a_divergence_row_is_held_in_both_directions() {
     let printed = gone.to_string();
     assert!(printed.contains("no longer diverges at"), "{printed}");
     assert!(printed.contains("drop the row"), "{printed}");
+}
+
+/// A row may list more than one answer at its site, with ` | ` between them, for a venue whose
+/// hosts answer the site differently by a property its description does not state: llvmpipe of
+/// one Mesa and LLVM stores the `x3` sites of `fetch-ordered-*-srgb` at 6,304 elements on one
+/// x86-64 AVX-512 host and at 6,496 on others. The row covers each answer it lists and no other,
+/// and is held while the run answers any of them; a row of one answer is held as before.
+#[test]
+fn a_ledger_row_of_two_answers_covers_either_and_no_third() {
+    use crate::known_gaps::{against, parse, Expectation, Now};
+    let case = LedgerCase::new("ledger-two-answers");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let answering = |ours: u32| {
+        let mut side = StubSide::new(words(&[ours]));
+        let row = replay_against(&case, &mut side, &recording).unwrap();
+        let found = against(std::slice::from_ref(&row), &[]);
+        let [Expectation::Unlisted { site, answer, .. }] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        (row, site.clone(), answer.clone())
+    };
+    let (nine, site, first) = answering(9);
+    let (eight, at, second) = answering(8);
+    let (six, _, third) = answering(6);
+    assert_eq!(at, site);
+    assert!(first != second && second != third && first != third);
+    let row = |answers: &str| {
+        parse(&format!(
+            "{}\t*\tdivergent\t{site}\t{answers}\ta difference this test writes down on purpose\n",
+            case.name()
+        ))
+        .unwrap()
+    };
+
+    // Either listed answer is the row's, so neither run is a surprise.
+    let two = row(&format!("{first} | {second}"));
+    assert_eq!(two.len(), 1, "{two:?}");
+    assert_eq!(against(std::slice::from_ref(&nine), &two), Vec::new());
+    assert_eq!(against(std::slice::from_ref(&eight), &two), Vec::new());
+
+    // A third answer is a new gap, and the row, none of whose answers the run held, looks fixed.
+    let found = against(std::slice::from_ref(&six), &two);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [
+                Expectation::Unlisted { answer, listed: Some(_), .. },
+                Expectation::NoLongerHeld { now: Now::Differs, .. },
+            ] if *answer == third
+        ),
+        "{found:?}"
+    );
+    // A run that no longer diverges reads the row as fixed, whichever answer it listed.
+    let mut fixed = StubSide::new(words(&[7]));
+    let exact = replay_against(&case, &mut fixed, &recording).unwrap();
+    let found = against(std::slice::from_ref(&exact), &two);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Expectation::NoLongerHeld {
+                now: Now::Matches,
+                ..
+            }]
+        ),
+        "{found:?}"
+    );
+
+    // A row of one answer covers that answer alone, in both directions, as before.
+    let one = row(&first);
+    assert_eq!(against(std::slice::from_ref(&nine), &one), Vec::new());
+    let found = against(std::slice::from_ref(&eight), &one);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [
+                Expectation::Unlisted { answer, .. },
+                Expectation::NoLongerHeld { now: Now::Differs, .. },
+            ] if *answer == second
+        ),
+        "{found:?}"
+    );
 }
 
 /// A divergence never launders a refusal of the same case: the verdict carries both, and the

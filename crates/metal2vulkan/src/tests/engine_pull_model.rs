@@ -17,8 +17,8 @@
 //! - A function that reads a perspective interpolant at a sample or an offset records
 //!   `PrecisionNote::ExtrapolatedInterpolation` on every profile, and no other does.
 //! - A centroid read of a multisampled pixel compiles on every profile whose reads it needs.
-//! - An offset read past the first block (`pm_offset_after_discard`, behind a branch to a discard)
-//!   is not lowered on any profile, `NotImplemented(DivergentInterpolation)`.
+//! - An offset read at a run-time offset past the first block (`pm_offset_after_discard`, behind a
+//!   branch to a discard) is not lowered on any profile, `NotImplemented(DivergentInterpolation)`.
 //! - An interpolant chosen at run time (a `select` of two) is not lowered,
 //!   `NotImplemented(PullModelInterpolation)`.
 //!
@@ -27,7 +27,7 @@
 
 use super::engine_multisample::{description, library, stems};
 use crate::budget::Budget;
-use crate::device::{Device, DevicePolicy};
+use crate::device::Device;
 use crate::error::{Error, Feature, Needs};
 use crate::metal::PixelFormat;
 use crate::pipeline::descriptor::{
@@ -66,8 +66,7 @@ fn an_interpolant_chosen_at_run_time_is_not_lowered() {
     };
     let mut checked = 0;
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem), DevicePolicy::RESIDENT_TABLES)
-            .expect("device");
+        let dev = Device::from_queries(description(&stem)).expect("device");
         for samples in [1, 4] {
             let what = format!("{stem} pm_selected at {samples}");
             let d = render(&lib, "pm_selected", (PixelFormat::RGBA32Float, 1), samples);
@@ -92,18 +91,20 @@ fn an_interpolant_chosen_at_run_time_is_not_lowered() {
 }
 
 /// An offset read past the function's first block (`pm_offset_after_discard`, whose reads follow a
-/// branch to a discard), where some of the quad's invocations may have left, is not lowered on
-/// any profile, before what the reads need is asked: `NotImplemented(DivergentInterpolation)`.
+/// branch to a discard), where some of the quad's invocations may have left, at a run-time offset
+/// (loaded from a buffer), is not lowered on any profile: `NotImplemented(DivergentInterpolation)`.
+/// Every profile refuses it so at one sample, and at four samples where it rasterizes four, so a
+/// profile that compiles it or refuses it otherwise fails the count.
 #[test]
 fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
     let Some(lib) = library("pull_model_interpolants") else {
         return;
     };
-    let mut checked = 0;
-    for stem in stems() {
-        let dev = Device::from_queries(description(&stem), DevicePolicy::RESIDENT_TABLES)
-            .expect("device");
-        for samples in [1, 4] {
+    let stems = stems();
+    let mut refused = [0; 2];
+    for stem in &stems {
+        let dev = Device::from_queries(description(stem)).expect("device");
+        for (at, samples) in [1, 4].into_iter().enumerate() {
             let what = format!("{stem} pm_offset_after_discard at {samples}");
             let d = render(
                 &lib,
@@ -115,20 +116,19 @@ fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
                 Err(Error::Unsupported(u)) if u.feature == Feature::RasterSampleCount => {
                     assert!(samples > 1, "{what}: {u:?}");
                 }
-                result => {
-                    let e = result.expect_err(&what);
-                    assert!(
-                        matches!(&e, Error::Unsupported(u)
-                            if u.feature == Feature::DivergentInterpolation
-                                && u.needs == Needs::NotImplemented),
-                        "{what}: {e:?}"
-                    );
-                    checked += 1;
+                Err(Error::Unsupported(u))
+                    if u.feature == Feature::DivergentInterpolation
+                        && u.needs == Needs::NotImplemented =>
+                {
+                    refused[at] += 1;
                 }
+                Err(e) => panic!("{what}: {e:?}"),
+                Ok(_) => panic!("{what}: compiled"),
             }
         }
     }
-    assert!(checked > 20, "{checked}");
+    assert_eq!(refused[0], stems.len(), "at one sample: {refused:?}");
+    assert!(refused[1] > 0, "at four samples: {refused:?}");
 }
 
 /// A render pipeline's graphics state states whether its fragment module statically uses
@@ -145,8 +145,7 @@ fn the_graphics_state_states_whether_the_fragment_module_interpolates_at_a_sampl
     };
     let mut checked = [0; 2];
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem), DevicePolicy::RESIDENT_TABLES)
-            .expect("device");
+        let dev = Device::from_queries(description(&stem)).expect("device");
         for (fragment, want) in [
             ("pm_center", false),
             ("pm_centroid", false),

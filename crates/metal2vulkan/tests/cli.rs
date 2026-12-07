@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use metal2vulkan::device::{Device, DeviceDescription, DevicePolicy};
+use metal2vulkan::device::{Device, DeviceDescription};
 use metal2vulkan::library::Library;
 use metal2vulkan::metal::VertexFormat;
 use metal2vulkan::pipeline::{
@@ -165,7 +165,7 @@ fn a_kernel_writes_the_pipeline_the_library_compiles() {
 
     let json = std::fs::read_to_string(profile("moltenvk-m3")).unwrap();
     let description = DeviceDescription::from_khronos_json(&json, None).unwrap();
-    let device = Device::from_queries(description, DevicePolicy::default()).unwrap();
+    let device = Device::from_queries(description).unwrap();
     let library = Library::parse(&std::fs::read(&input).unwrap()).unwrap();
     let kernel = FunctionDescriptor::new(library.function("ob3_texture_array").unwrap());
     let descriptor = ComputePipelineDescriptor::new(StageSource::Function(kernel));
@@ -285,6 +285,25 @@ fn the_binary_prints_its_help() {
         assert!(stdout.starts_with("usage: metal2vulkan "), "{stdout}");
         assert!(stdout.contains("METAL2VULKAN_REPRO_DIR"), "{stdout}");
     }
+    assert!(scratch.names().is_empty());
+}
+
+/// The built binary prints the crate's Cargo version and nothing else: the project version (the
+/// weekly release's tag, `scripts/project-version`) is not built in.
+#[test]
+fn the_binary_prints_its_version() {
+    let scratch = Scratch::new();
+    for flag in ["--version", "-V"] {
+        let result = cli(&scratch, &[os(flag)], &[]);
+        assert_eq!(result.status.code(), Some(0), "{}", text(&result.stderr));
+        assert_eq!(
+            text(&result.stdout),
+            format!("metal2vulkan {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(text(&result.stderr), "");
+    }
+    let help = text(&cli(&scratch, &[os("--help")], &[]).stdout);
+    assert!(help.contains("-V, --version"), "{help}");
     assert!(scratch.names().is_empty());
 }
 
@@ -470,9 +489,7 @@ fn a_device_file_takes_the_place_of_a_profile() {
     let device_file = scratch.join("device.json");
     std::fs::write(
         &device_file,
-        ReproDevice::new(description, DevicePolicy::default())
-            .to_json()
-            .unwrap(),
+        ReproDevice::new(description).to_json().unwrap(),
     )
     .unwrap();
     let input = fixture("ob3_texture_array.air");

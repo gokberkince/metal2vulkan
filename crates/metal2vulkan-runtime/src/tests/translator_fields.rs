@@ -28,9 +28,6 @@ enum Verdict {
 
 use Verdict::{Applied, Fact, Refused};
 
-/// The draw's set-0 bindings, which `draws` refuses (`of_the_device`).
-const SET_0: &str = "a set-0 binding, which draws() refuses";
-
 const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     (
         "topology",
@@ -47,7 +44,6 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     ("alpha_to_one", Applied),
     ("rasterizer_discard", Applied),
     ("dynamic_states", Applied),
-    ("input_attachments", Refused(SET_0)),
     (
         "max_vertex_amplification_count",
         Refused("refuse() refuses the descriptor's count other than 1"),
@@ -99,6 +95,8 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
     ),
     ("sample_mask", Applied),
     ("logic_op", Applied),
+    ("max_total_threads_per_object_threadgroup", Applied),
+    ("max_total_threads_per_mesh_threadgroup", Applied),
 ];
 
 const RENDER_PIPELINE: &[(&str, Verdict)] = &[
@@ -137,22 +135,12 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
     ("precision_notes", Applied),
     ("strategies", Fact("a census of the lowering, for coverage")),
     (
-        "constant_blob",
-        Fact("under the identity domains the module holds its constant data"),
-    ),
-    (
         "rounded_colors",
         Fact("what the rounding costs, which the module pays"),
     ),
-    (
-        "specialized_notes",
-        Fact("the runtime announces every note of precision_notes, these among them"),
-    ),
     ("own_pixel_textures", Applied),
-    (
-        "level_reads",
-        Fact("the runtime takes a read of a texture as one of its whole bound view"),
-    ),
+    ("in_place_colors", Applied),
+    ("in_place_textures", Applied),
     (
         "private_bytes",
         Fact("the bytes FunctionStorageAssumed's announcement may name"),

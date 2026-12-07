@@ -743,15 +743,12 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_per_stage_descriptor_storage_buffers: p.u32("maxPerStageDescriptorStorageBuffers")?,
         max_per_stage_descriptor_sampled_images: p.u32("maxPerStageDescriptorSampledImages")?,
         max_per_stage_descriptor_storage_images: p.u32("maxPerStageDescriptorStorageImages")?,
-        max_per_stage_descriptor_input_attachments: p
-            .u32("maxPerStageDescriptorInputAttachments")?,
         max_per_stage_resources: p.u32("maxPerStageResources")?,
         max_descriptor_set_samplers: p.u32("maxDescriptorSetSamplers")?,
         max_descriptor_set_uniform_buffers: p.u32("maxDescriptorSetUniformBuffers")?,
         max_descriptor_set_storage_buffers: p.u32("maxDescriptorSetStorageBuffers")?,
         max_descriptor_set_sampled_images: p.u32("maxDescriptorSetSampledImages")?,
         max_descriptor_set_storage_images: p.u32("maxDescriptorSetStorageImages")?,
-        max_descriptor_set_input_attachments: p.u32("maxDescriptorSetInputAttachments")?,
         max_descriptor_set_update_after_bind_samplers: p
             .u32("maxDescriptorSetUpdateAfterBindSamplers")?,
         max_descriptor_set_update_after_bind_sampled_images: p
@@ -765,6 +762,8 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_per_stage_descriptor_update_after_bind_storage_images: p
             .u32("maxPerStageDescriptorUpdateAfterBindStorageImages")?,
         max_per_stage_update_after_bind_resources: p.u32("maxPerStageUpdateAfterBindResources")?,
+        max_update_after_bind_descriptors_in_all_pools: p
+            .u32("maxUpdateAfterBindDescriptorsInAllPools")?,
         max_storage_buffer_range: p.u32("maxStorageBufferRange")?,
         max_uniform_buffer_range: p.u32("maxUniformBufferRange")?,
         min_storage_buffer_offset_alignment: align("minStorageBufferOffsetAlignment")?,
@@ -966,14 +965,12 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
         ("maxPerStageDescriptorStorageBuffers", n(4)),
         ("maxPerStageDescriptorSampledImages", n(16)),
         ("maxPerStageDescriptorStorageImages", n(4)),
-        ("maxPerStageDescriptorInputAttachments", n(4)),
         ("maxPerStageResources", n(128)),
         ("maxDescriptorSetSamplers", n(96)),
         ("maxDescriptorSetUniformBuffers", n(72)),
         ("maxDescriptorSetStorageBuffers", n(24)),
         ("maxDescriptorSetSampledImages", n(96)),
         ("maxDescriptorSetStorageImages", n(24)),
-        ("maxDescriptorSetInputAttachments", n(4)),
         ("maxVertexInputAttributes", n(16)),
         ("maxVertexInputBindings", n(16)),
         ("maxVertexInputAttributeOffset", n(2047)),

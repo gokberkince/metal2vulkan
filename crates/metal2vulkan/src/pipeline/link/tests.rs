@@ -4,14 +4,13 @@
 
 mod property;
 mod render;
-mod sweep;
 
 use std::collections::BTreeSet;
 
 use super::*;
 use crate::device::derive::vk_stage;
 use crate::device::subgroup::SubgroupRequirement;
-use crate::device::DevicePolicy;
+use crate::error::{Cause, Needs, RefusalBasis, VaryingCause};
 use crate::library::FunctionCompileKey;
 use crate::lower::push::MOST_BYTES as MOST;
 use crate::pipeline::artifact::{Reconvergence, StrategyCensus};
@@ -19,7 +18,9 @@ use crate::pipeline::interface::{StageDescriptor, StageSpec};
 use crate::pipeline::stage_io::{
     Interpolation, IoNumeric, IoRole, IoType, IoVariable, Sampling, StageBuiltin, StageIo,
 };
-use crate::pipeline::sym::{AirUserKey, CombinedSampler, PushField, SamplerRef, SyntheticBinding};
+use crate::pipeline::sym::{
+    AirUserKey, HandleClass, ImageAccess, ImageDim, PushField, SyntheticBinding,
+};
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::ids::{GlobalId, TypeId};
 use crate::spirv::ir::{
@@ -31,16 +32,10 @@ use crate::spirv::serialize::serialize;
 // ---- Fixtures ----
 
 pub(super) fn profile(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile")
+    crate::pipeline::testing::profile(stem).expect("profile")
 }
 
-/// Committed profile `stem` under the identity domains, the runtime's: the only domains where a
-/// vertex attribute is fetched in fixed function (outside them every attribute is pulled).
-pub(super) fn identity_profile(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem, DevicePolicy::default()).expect("profile")
-}
-
-/// Whether `r` is the identity domains' refusal of an attribute fixed-function input cannot
+/// Whether `r` is the refusal of an attribute fixed-function input cannot
 /// fetch as laid out (`Feature::VertexInputLayout`).
 pub(super) fn layout_refused<T>(r: &Result<T, Error>) -> bool {
     matches!(r, Err(Error::Unsupported(u)) if u.feature == crate::error::Feature::VertexInputLayout)
@@ -58,6 +53,16 @@ pub(super) fn io_ty(numeric: IoNumeric, components: u8) -> IoType {
         components,
         source_bits: 32,
     }
+}
+
+/// `Unsupported{UnmatchedVarying}` needing `needs`, naming `cause`.
+pub(super) fn unmatched(needs: Needs, cause: VaryingCause) -> Error {
+    Unsupported {
+        needs,
+        cause: Some(Cause::UnmatchedVarying(cause)),
+        ..Unsupported::not_representable(Feature::UnmatchedVarying)
+    }
+    .into()
 }
 
 /// Vertex attribute `index`, fetched by fixed-function vertex input.
@@ -135,8 +140,6 @@ pub(super) fn iface(
         push: crate::lower::push::place(stage, 0, MOST, &BTreeSet::new()),
         descriptors,
         spec,
-        needs_pointer_translation: false,
-        needs_handle_translation: false,
         io: positioned(stage, StageIo::default()),
         tessellation: None,
         writes_memory: false,
@@ -149,9 +152,10 @@ pub(super) fn iface(
         unbound_storage_textures: false,
         numbered_samplers: Vec::new(),
         own_pixel_textures: Vec::new(),
-        level_reads: Vec::new(),
+        in_place_colors: Vec::new(),
+        in_place_textures: Vec::new(),
         private_bytes: 0,
-        sampler_arrays: Vec::new(),
+        handle_float_images: false,
     }
 }
 
@@ -176,14 +180,12 @@ pub(super) fn artifact(
         precision: Vec::new(),
         strategies: StrategyCensus::default(),
         stats: crate::pipeline::artifact::ModuleStats::default(),
-        blob: None,
         requirements,
         variant_bits: 0,
         profile: [0; 32],
         kernel: Default::default(),
         reflection: None,
         slot_writes: Vec::new(),
-        specialized: Vec::new(),
     }
 }
 
@@ -338,36 +340,45 @@ fn stage_of(d: &StageDescriptor) -> vk::ShaderStageFlags {
 // ---- The link contract ----
 
 /// Every descriptor kind reads back with the type its storage class and data type declare, a
-/// descriptor array with its length; spec constants carry their size and default.
+/// heap array with count 0 (link's to set); spec constants carry their size and default.
 #[test]
 fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
     let k = Stage::Kernel;
     let mut b = ModuleBuilder::new();
     ssbo(&mut b, res(k, ResourceKind::Buffer, 3));
-    ubo(
+    let directory = ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory);
+    ubo(&mut b, res(k, directory, 0), 2);
+    let storage = image(&mut b, Dim::D2, ImageUsage::Storage);
+    opaque(
         &mut b,
-        res(
-            k,
-            ResourceKind::Synthetic(SyntheticBinding::ArgumentTable),
-            0,
-        ),
-        2,
+        res(k, ResourceKind::TileAttachment(1), 0),
+        storage,
+        1,
     );
     let sampled = image(&mut b, Dim::D2, ImageUsage::Sampled);
-    opaque(&mut b, res(k, ResourceKind::Texture, 0), sampled, 1);
-    let storage = image(&mut b, Dim::D2, ImageUsage::Storage);
-    opaque(&mut b, res(k, ResourceKind::Texture, 1), storage, 1);
+    heap_array(
+        &mut b,
+        res(k, heap(ImageDim::D2, ImageAccess::Sampled), 0),
+        sampled,
+    );
     let texel = image(&mut b, Dim::Buffer, ImageUsage::Sampled);
-    opaque(&mut b, res(k, ResourceKind::Texture, 2), texel, 1);
+    heap_array(
+        &mut b,
+        res(k, heap(ImageDim::Buffer, ImageAccess::Sampled), 0),
+        texel,
+    );
     let stexel = image(&mut b, Dim::Buffer, ImageUsage::Storage);
-    opaque(&mut b, res(k, ResourceKind::Texture, 3), stexel, 1);
-    opaque(&mut b, res(k, ResourceKind::Texture, 4), sampled, 3);
+    heap_array(
+        &mut b,
+        res(k, heap(ImageDim::Buffer, ImageAccess::Storage), 0),
+        stexel,
+    );
     let sampler = b.ty(Type::Sampler).expect("sampler");
-    opaque(&mut b, res(k, ResourceKind::Sampler, 0), sampler, 1);
-    let combined = b
-        .ty(Type::SampledImage { image: sampled })
-        .expect("combined");
-    opaque(&mut b, res(k, combined_kind(), 5), combined, 1);
+    let samplers = ResourceKind::Heap(HandleClass::Sampler {
+        compare: false,
+        integer: false,
+    });
+    heap_array(&mut b, res(k, samplers, 0), sampler);
     let u = u32_ty(&mut b);
     b.spec(SpecKey::TgLength(0), u, ConstBits(64))
         .expect("spec");
@@ -382,28 +393,33 @@ fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
         .iter()
         .map(|d| (d.slot, d.ty, d.count))
         .collect();
-    assert_eq!(
-        got,
-        vec![
-            (res(k, ResourceKind::Buffer, 3), T::STORAGE_BUFFER, 1),
-            (res(k, ResourceKind::Texture, 0), T::SAMPLED_IMAGE, 1),
-            (res(k, ResourceKind::Texture, 1), T::STORAGE_IMAGE, 1),
-            (res(k, ResourceKind::Texture, 2), T::UNIFORM_TEXEL_BUFFER, 1),
-            (res(k, ResourceKind::Texture, 3), T::STORAGE_TEXEL_BUFFER, 1),
-            (res(k, ResourceKind::Texture, 4), T::SAMPLED_IMAGE, 3),
-            (res(k, ResourceKind::Sampler, 0), T::SAMPLER, 1),
-            (
-                res(
-                    k,
-                    ResourceKind::Synthetic(SyntheticBinding::ArgumentTable),
-                    0
-                ),
-                T::UNIFORM_BUFFER,
-                1
-            ),
-            (res(k, combined_kind(), 5), T::COMBINED_IMAGE_SAMPLER, 1),
-        ]
-    );
+    let mut want = vec![
+        (res(k, ResourceKind::Buffer, 3), T::STORAGE_BUFFER, 1),
+        (res(k, directory, 0), T::UNIFORM_BUFFER, 1),
+        (
+            res(k, ResourceKind::TileAttachment(1), 0),
+            T::STORAGE_IMAGE,
+            1,
+        ),
+        (
+            res(k, heap(ImageDim::D2, ImageAccess::Sampled), 0),
+            T::SAMPLED_IMAGE,
+            0,
+        ),
+        (
+            res(k, heap(ImageDim::Buffer, ImageAccess::Sampled), 0),
+            T::UNIFORM_TEXEL_BUFFER,
+            0,
+        ),
+        (
+            res(k, heap(ImageDim::Buffer, ImageAccess::Storage), 0),
+            T::STORAGE_TEXEL_BUFFER,
+            0,
+        ),
+        (res(k, samplers, 0), T::SAMPLER, 0),
+    ];
+    want.sort();
+    assert_eq!(got, want);
     use crate::pipeline::sym::Axis;
     assert_eq!(
         s.spec,
@@ -527,11 +543,11 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
         fr,
         vec![
             StageDescriptor::new(res(fr, ResourceKind::Buffer, 0), T::UNIFORM_BUFFER, 1),
-            StageDescriptor::new(res(fr, ResourceKind::Texture, 2), T::SAMPLED_IMAGE, 4),
+            StageDescriptor::new(res(fr, ResourceKind::Buffer, 2), T::STORAGE_BUFFER, 1),
             StageDescriptor::new(
                 res(
                     fr,
-                    ResourceKind::Synthetic(SyntheticBinding::ArgumentTable),
+                    ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory),
                     0,
                 ),
                 T::UNIFORM_BUFFER,
@@ -571,7 +587,7 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
         set.bindings[4].source,
         BindingSource::Synthetic {
             stage: fr,
-            binding: SyntheticBinding::ArgumentTable
+            binding: SyntheticBinding::FunctionTableDirectory
         }
     );
     assert_eq!(
@@ -776,15 +792,172 @@ fn a_mesh_pipelines_fragment_reads_its_primitive_outputs_per_primitive() {
         stage_io(vec![], vec![varying("weight", f4, None)]),
     );
     needs(link(&[&v, &f], &render(), &p));
-    // An input the mesh function does not write, or writes with another type.
-    for input in [varying("other", f4, SMOOTH), varying("id", f4, flat)] {
-        let primitive: &[&str] = if input.key == key("id") { &["id"] } else { &[] };
+    // An input the mesh function does not write, or writes with another type, names how it
+    // differs: the key, then the numeric class, the width and the count.
+    let mut h4 = f4;
+    h4.source_bits = 16;
+    let f2 = io_ty(IoNumeric::Float, 2);
+    for (name, ty, primitive, cause) in [
+        ("other", f4, &[][..], VaryingCause::KeyUnwritten),
+        ("id", f4, &["id"][..], VaryingCause::NumericClass),
+        ("weight", h4, &["weight"][..], VaryingCause::BitWidth),
+        ("weight", f2, &["weight"][..], VaryingCause::ComponentCount),
+    ] {
+        let input = varying(name, ty, flat);
         let r = link(&[&m, &fragment(vec![input], primitive)], &mesh, &p);
         assert_eq!(
             r.err(),
-            Some(Unsupported::not_representable(Feature::UnmatchedVarying).into())
+            Some(unmatched(Needs::NotRepresentable, cause)),
+            "{name}: {cause:?}"
         );
     }
+}
+
+/// A fragment input read at another component count than its producer writes is Metal's link
+/// error behind a producer whose module does not state `agx.allow_mismatched_component_counts`
+/// as 1 (`StageIo::mismatched_component_counts`, a vertex or mesh function's). Behind a vertex
+/// function that does, Metal makes the pipeline: a narrower input reads the output's first lanes,
+/// so it takes the output's location and component, which Vulkan matches under `maintenance4`
+/// (one form, the floor's; a description without it is the gap), and a wider one, whose lanes
+/// past the output's Metal leaves undefined, is this translator's gap, as is any mismatch behind a
+/// mesh function, whose flag is not measured. The flag on the fragment function alone, another
+/// numeric class, or a key the producer does not write stays Metal's link error.
+#[test]
+fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
+    use crate::device::requirements::VkFeature;
+    let p = profile("lavapipe");
+    let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
+    let [u1, u2, u3] = [1, 2, 3].map(|n| io_ty(IoNumeric::Uint, n));
+    let flat = Some(Interpolation::Flat);
+    let link_error = unmatched(Needs::NotRepresentable, VaryingCause::ComponentCount);
+    let gap = unmatched(Needs::NotImplemented, VaryingCause::ComponentCount);
+    let producer = |stage: Stage, outputs: Vec<IoVariable>, flagged: bool| {
+        let mut io = stage_io(vec![], outputs);
+        io.mismatched_component_counts = flagged;
+        with_io(stage, io)
+    };
+    let fragment = |inputs: Vec<IoVariable>, flagged: bool| {
+        let mut io = stage_io(inputs, vec![color(0, 0, f4)]);
+        io.mismatched_component_counts = flagged;
+        with_io(Stage::Fragment, io)
+    };
+    // Narrower: each input at its output's location, component 0, beside matched varyings.
+    let outputs = vec![
+        varying("a", f4, None),
+        varying("v", f4, None),
+        varying("n", u3, None),
+    ];
+    let vs = producer(Stage::Vertex, outputs.clone(), true);
+    for (v, n) in [(f2, u1), (io_ty(IoNumeric::Float, 1), u2)] {
+        for interpolation in [SMOOTH, flat] {
+            let fs = fragment(
+                vec![
+                    varying("n", n, flat),
+                    varying("v", v, interpolation),
+                    varying("a", f4, SMOOTH),
+                ],
+                false,
+            );
+            let l = link(&[&vs, &fs], &render(), &p).expect("a narrower input links");
+            for (k, at) in [("a", (0, 0)), ("v", (1, 0)), ("n", (2, 0))] {
+                assert_eq!(l.table.locations[&key(k)], at, "{k}");
+            }
+        }
+    }
+    // Without `maintenance4` in the description, the narrower input is the gap.
+    let fs = fragment(vec![varying("v", f2, SMOOTH)], false);
+    let p_without =
+        crate::pipeline::testing::profile_without("lavapipe", &[VkFeature::Maintenance4])
+            .expect("profile");
+    assert_eq!(
+        link(&[&vs, &fs], &render(), &p_without).err(),
+        Some(gap.clone())
+    );
+    // Wider: the gap behind the flag; Metal's link error without it.
+    let narrow_vs = |flagged| producer(Stage::Vertex, vec![varying("v", f2, None)], flagged);
+    let wide_fs = fragment(vec![varying("v", f4, SMOOTH)], false);
+    assert_eq!(
+        link(&[&narrow_vs(true), &wide_fs], &render(), &p).err(),
+        Some(gap.clone())
+    );
+    for (written, read) in [(f4, f2), (f2, f4)] {
+        let fs = fragment(vec![varying("v", read, SMOOTH)], false);
+        let plain = producer(Stage::Vertex, vec![varying("v", written, None)], false);
+        assert_eq!(
+            link(&[&plain, &fs], &render(), &p).err(),
+            Some(link_error.clone())
+        );
+        let fs_flagged = fragment(vec![varying("v", read, SMOOTH)], true);
+        assert_eq!(
+            link(&[&plain, &fs_flagged], &render(), &p).err(),
+            Some(link_error.clone())
+        );
+        // A mesh function's flag is not measured: either way the gap.
+        let mesh = producer(Stage::Mesh, vec![varying("v", written, None)], true);
+        assert_eq!(
+            link(&[&mesh, &fs], &LinkInputs::Mesh(Box::default()), &p).err(),
+            Some(gap.clone())
+        );
+    }
+    // Behind the flag: another numeric class, another width, or a key the vertex function does
+    // not write, each named.
+    let mut h2 = f2;
+    h2.source_bits = 16;
+    for (input, cause) in [
+        (varying("v", u2, flat), VaryingCause::NumericClass),
+        (varying("v", h2, SMOOTH), VaryingCause::BitWidth),
+        (varying("w", f2, SMOOTH), VaryingCause::KeyUnwritten),
+    ] {
+        assert_eq!(
+            link(&[&vs, &fragment(vec![input], false)], &render(), &p).err(),
+            Some(unmatched(Needs::NotRepresentable, cause)),
+            "{cause:?}"
+        );
+    }
+}
+
+/// Metal's own link error, each of the four ways the conformance case `unmatched-varyings` reads
+/// a vertex function's `float4` otherwise (an `int4`, a `half4`, a `float2`, an unwritten key),
+/// is Metal's refusal (`MetalMeasured`), not a device's lack; a wider input behind a vertex
+/// function whose module states `agx.allow_mismatched_component_counts`, which Metal links and a
+/// vertex function compiled alone does not, is this translator's gap (`Ours`).
+#[test]
+fn metals_link_errors_are_metals_and_the_flagged_count_is_ours() {
+    let p = profile("lavapipe");
+    let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
+    let mut h4 = f4;
+    h4.source_bits = 16;
+    let vertex = |ty: IoType, flagged: bool| {
+        let mut io = stage_io(vec![], vec![varying("v", ty, None)]);
+        io.mismatched_component_counts = flagged;
+        with_io(Stage::Vertex, io)
+    };
+    let basis = |vs: &FunctionArtifact, input: IoVariable| {
+        let fs = with_io(
+            Stage::Fragment,
+            stage_io(vec![input], vec![color(0, 0, f4)]),
+        );
+        let refused = link(&[vs, &fs], &render(), &p).expect_err("refused");
+        refused.basis()
+    };
+    let flat = Some(Interpolation::Flat);
+    for input in [
+        varying("v", io_ty(IoNumeric::Sint, 4), flat),
+        varying("v", h4, SMOOTH),
+        varying("v", f2, SMOOTH),
+        varying("w", f4, SMOOTH),
+    ] {
+        let name = input.key.clone();
+        assert_eq!(
+            basis(&vertex(f4, false), input),
+            Some(RefusalBasis::MetalMeasured),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        basis(&vertex(f2, true), varying("v", f4, SMOOTH)),
+        Some(RefusalBasis::Ours)
+    );
 }
 
 /// An acceleration structure binding is an `ACCELERATION_STRUCTURE_KHR` descriptor fed by its
@@ -844,9 +1017,37 @@ fn acceleration_structures_bind_at_their_buffer_slot() {
 }
 
 /// A 2D float heap class, sampled or storage (formatless).
-fn heap_class(access: crate::pipeline::sym::ImageAccess) -> crate::pipeline::sym::HandleClass {
-    use crate::pipeline::sym::{HandleClass, ImageDim, ImageHandleClass, SampledType};
-    use crate::pipeline::sym::{ImageAccess, StorageFormatClass};
+/// The heap kind of a float, single-sampled, non-arrayed image of `dim` and `access`.
+fn heap(dim: ImageDim, access: ImageAccess) -> ResourceKind {
+    use crate::pipeline::sym::{ImageHandleClass, SampledType, StorageFormatClass};
+    ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+        dim,
+        arrayed: false,
+        multisampled: false,
+        sampled_type: SampledType::Float,
+        depth_compare: false,
+        access,
+        format: match access {
+            ImageAccess::Storage => StorageFormatClass::Unknown,
+            _ => StorageFormatClass::NotStorage,
+        },
+    }))
+}
+
+/// Declare a heap array of `slot`: a runtime array of `ty`.
+fn heap_array(b: &mut ModuleBuilder, slot: ResourceSlot, ty: TypeId) {
+    let array = b
+        .ty(Type::RuntimeArray {
+            elem: ty,
+            stride: None,
+        })
+        .expect("runtime array");
+    b.resource(slot, StorageClass::UniformConstant, array)
+        .expect("heap array");
+}
+
+fn heap_class(access: ImageAccess) -> HandleClass {
+    use crate::pipeline::sym::{ImageHandleClass, SampledType, StorageFormatClass};
     HandleClass::Image(ImageHandleClass {
         dim: ImageDim::D2,
         arrayed: false,
@@ -861,13 +1062,14 @@ fn heap_class(access: crate::pipeline::sym::ImageAccess) -> crate::pipeline::sym
     })
 }
 
-/// Heap arrays are set 1, one binding per class in class order, shared by the stages that declare
-/// the class, `PARTIALLY_BOUND | UPDATE_AFTER_BIND` in an `UPDATE_AFTER_BIND_POOL` set, and
-/// `UPDATE_UNUSED_WHILE_PENDING` on a profile with the feature (the M3 Max's), all of the heap
-/// capacity; set 0 is numbered as before and the handle table is a set-0 storage buffer.
+/// Heap arrays are set 1, the same layout for every pipeline (`identity_set`): the sampled- and
+/// storage-image arrays (bindings 0 and 1) and the two texel-buffer arrays (5 and 6) of
+/// `IDENTITY_TEXTURES` elements, the three sampler arrays (2, 3 and 4) of `IDENTITY_SAMPLERS`, each
+/// seen by every stage, `PARTIALLY_BOUND | UPDATE_AFTER_BIND | UPDATE_UNUSED_WHILE_PENDING` in an
+/// `UPDATE_AFTER_BIND_POOL` set. A class's symbols in every stage that declares it name its
+/// descriptor type's binding; set 0 is numbered as before.
 #[test]
-fn heap_arrays_are_set_one_at_the_heap_capacity() {
-    use crate::pipeline::sym::ImageAccess;
+fn heap_arrays_are_set_one_s_identity_arrays() {
     use vk::DescriptorType as T;
     let p = profile("moltenvk-m3");
     let (v, fr) = (Stage::Vertex, Stage::Fragment);
@@ -875,13 +1077,7 @@ fn heap_arrays_are_set_one_at_the_heap_capacity() {
         heap_class(ImageAccess::Sampled),
         heap_class(ImageAccess::Storage),
     );
-    let table = |s| {
-        StageDescriptor::new(
-            res(s, ResourceKind::Synthetic(SyntheticBinding::HandleTable), 0),
-            T::STORAGE_BUFFER,
-            1,
-        )
-    };
+    let table = |s| StageDescriptor::new(res(s, ResourceKind::Buffer, 0), T::STORAGE_BUFFER, 1);
     let vs = iface(
         v,
         vec![
@@ -894,7 +1090,7 @@ fn heap_arrays_are_set_one_at_the_heap_capacity() {
         fr,
         vec![
             table(fr),
-            StageDescriptor::new(res(fr, ResourceKind::Texture, 1), T::SAMPLED_IMAGE, 1),
+            StageDescriptor::new(res(fr, ResourceKind::Buffer, 1), T::STORAGE_BUFFER, 1),
             StageDescriptor::new(res(fr, ResourceKind::Heap(sampled), 0), T::SAMPLED_IMAGE, 0),
             StageDescriptor::new(res(fr, ResourceKind::Heap(storage), 0), T::STORAGE_IMAGE, 0),
         ],
@@ -911,40 +1107,35 @@ fn heap_arrays_are_set_one_at_the_heap_capacity() {
         set1.flags,
         vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
     );
-    let order = [sampled, storage];
-    assert!(sampled < storage);
-    let lim = &p.fields().limits;
-    // Fragment set 0 holds the table and one sampled image; the fragment arrays split what
-    // remains of each limit after the reserved color attachments.
-    let capacity = [
-        u64::from(lim.max_descriptor_set_update_after_bind_sampled_images) - 1,
-        u64::from(lim.max_per_stage_descriptor_update_after_bind_sampled_images) - 1,
-        u64::from(lim.max_descriptor_set_update_after_bind_storage_images),
-        u64::from(lim.max_per_stage_descriptor_update_after_bind_storage_images),
-        (u64::from(lim.max_per_stage_update_after_bind_resources) - 2 - 8) / 2,
-        u64::from(crate::memory::handles::TABLE_CAPACITY),
-    ]
-    .into_iter()
-    .min()
-    .unwrap();
-    for (n, b) in set1.bindings.iter().enumerate() {
-        assert_eq!(b.binding, n as u32);
-        assert_eq!(b.source, BindingSource::Heap(order[n]));
-        assert_eq!(u64::from(b.count), capacity);
-        assert!(super::heap_unused_while_pending(&p));
-        assert_eq!(
-            b.flags,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
-        );
-    }
-    assert_eq!(set1.bindings[0].ty, T::SAMPLED_IMAGE);
-    assert_eq!(
-        set1.bindings[0].stages,
-        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-    );
-    assert_eq!(set1.bindings[1].stages, vk::ShaderStageFlags::FRAGMENT);
+    let (textures, samplers) = (IDENTITY_TEXTURES, IDENTITY_SAMPLERS);
+    let want = [
+        (T::SAMPLED_IMAGE, textures),
+        (T::STORAGE_IMAGE, textures),
+        (T::SAMPLER, samplers),
+        (T::SAMPLER, samplers),
+        (T::SAMPLER, samplers),
+        (T::UNIFORM_TEXEL_BUFFER, textures),
+        (T::STORAGE_TEXEL_BUFFER, textures),
+    ];
+    let got: Vec<_> = (set1.bindings.iter())
+        .map(|b| (b.binding, b.ty, b.count, b.stages, b.source, b.flags))
+        .collect();
+    let want: Vec<_> = (0u32..)
+        .zip(want)
+        .map(|(n, (ty, count))| {
+            (
+                n,
+                ty,
+                count,
+                vk::ShaderStageFlags::ALL,
+                BindingSource::IdentityArray,
+                vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                    | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                    | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
     // Both stages' symbols of the shared class name one binding.
     assert_eq!(
         l.table.bindings[&res(v, ResourceKind::Heap(sampled), 0)],
@@ -967,135 +1158,92 @@ fn heap_arrays_are_set_one_at_the_heap_capacity() {
         .all(|(_, (set, _))| *set == 0));
 }
 
-/// The heap capacity is bounded by the update-after-bind limits once set 0 is counted: a limit
-/// with room for fewer than one element per array is a typed limit refusal, and a profile
-/// without the layout's features refuses the heap naming them.
+/// A second-plane class a stage declares is set 2's one array ([`SECOND_PLANE_SET`]): binding 0,
+/// `IDENTITY_TEXTURES` sampled images seen by every stage, `PARTIALLY_BOUND | UPDATE_AFTER_BIND |
+/// UPDATE_UNUSED_WHILE_PENDING` in an `UPDATE_AFTER_BIND_POOL` set after set 1, where the texture's
+/// own class stays; a layout of no such class ends at set 1. A device whose limits do not hold
+/// the array beside set 1's is refused the layout, naming the first limit it misses.
 #[test]
-fn the_heap_capacity_follows_the_update_after_bind_limits() {
-    use crate::pipeline::sym::ImageAccess;
+fn a_second_plane_class_is_set_two_s_array() {
+    use crate::device::requirements::VkLimit;
     use vk::DescriptorType as T;
-    let k = Stage::Kernel;
+    let p = profile("amd-780m-radv");
+    assert!(p.second_planes());
+    let (v, fr) = (Stage::Vertex, Stage::Fragment);
     let sampled = heap_class(ImageAccess::Sampled);
-    let heap_iface = |extra: u32| {
-        let mut d: Vec<StageDescriptor> = (0..extra)
-            .map(|i| StageDescriptor::new(res(k, ResourceKind::Texture, i), T::SAMPLED_IMAGE, 1))
-            .collect();
-        d.push(StageDescriptor::new(
-            res(k, ResourceKind::Heap(sampled), 0),
-            T::SAMPLED_IMAGE,
-            0,
-        ));
-        artifact(iface(k, d, vec![]), None)
+    let HandleClass::Image(image) = sampled else {
+        unreachable!("an image class");
     };
-    let mut p = profile("moltenvk-m3");
-    p.edit(|x| {
-        x.limits
-            .max_per_stage_descriptor_update_after_bind_sampled_images = 10
-    });
-    let l = link(&[&heap_iface(3)], &LinkInputs::compute(), &p).expect("link");
-    assert_eq!(l.layout.sets[1].bindings[0].count, 7);
-    p.edit(|x| {
-        x.limits
-            .max_per_stage_descriptor_update_after_bind_sampled_images = 3
-    });
-    assert!(matches!(
-        link(&[&heap_iface(3)], &LinkInputs::compute(), &p),
-        Err(Error::Unsupported(Unsupported {
-            feature: Feature::DescriptorCount,
-            needs: crate::error::Needs::AnyOf(_),
-            ..
-        }))
-    ));
-    let mut p = profile("moltenvk-m3");
-    p.edit(|x| x.descriptors.update_after_bind_sampled_image = false);
-    match link(&[&heap_iface(0)], &LinkInputs::compute(), &p) {
-        Err(Error::Unsupported(u)) => {
-            assert_eq!(u.feature, Feature::ArgumentBufferTextures);
-            assert_eq!(
-                u.needs,
-                crate::error::Needs::AnyOf(vec![vec![Capability::Feature(
-                    VkFeature::DescriptorBindingSampledImageUpdateAfterBind
-                )]])
-            );
+    let plane = HandleClass::SecondPlane(image);
+    let table = |s| StageDescriptor::new(res(s, ResourceKind::Buffer, 0), T::STORAGE_BUFFER, 1);
+    let vs = iface(v, vec![table(v)], vec![]);
+    let fs = |plane: bool| {
+        let mut d = vec![
+            table(fr),
+            StageDescriptor::new(res(fr, ResourceKind::Heap(sampled), 0), T::SAMPLED_IMAGE, 0),
+        ];
+        if plane {
+            let at = res(fr, ResourceKind::Heap(HandleClass::SecondPlane(image)), 0);
+            d.push(StageDescriptor::new(at, T::SAMPLED_IMAGE, 0));
         }
-        other => panic!("{other:?}"),
-    }
-}
-
-/// A combined image sampler whose sampler is the runtime `[[sampler(2)]]`.
-fn combined_kind() -> ResourceKind {
-    ResourceKind::CombinedTextureSampler(CombinedSampler::new(SamplerRef::Slot(2), false, false))
-}
-
-/// A combined image sampler's source names its texture slot and its sampler; a constexpr sampler is
-/// baked into the layout for its use, a runtime one is not.
-#[test]
-fn combined_image_samplers_name_their_texture_and_sampler() {
-    let p = profile("moltenvk-m3");
-    let k = Stage::Kernel;
-    let words = [34_901_797_601_017_929, 0];
-    let runtime = CombinedSampler::new(SamplerRef::Slot(2), false, false);
-    let constexpr = CombinedSampler::new(SamplerRef::Constexpr(words), true, false);
-    let d = |c| {
-        StageDescriptor::new(
-            res(k, ResourceKind::CombinedTextureSampler(c), 7),
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            1,
-        )
+        iface(fr, d, vec![])
     };
-    let a = artifact(iface(k, vec![d(runtime), d(constexpr)], vec![]), None);
-    let l = link(&[&a], &LinkInputs::compute(), &p).expect("link");
-    let texture = SlotRef {
-        stage: k,
-        class: SlotClass::Texture,
-        index: 7,
-    };
-    let b = &l.layout.sets[0].bindings;
-    assert_eq!(b.len(), 2);
-    let by = |c: CombinedSampler| {
-        b.iter()
-            .find(|x| {
-                x.source
-                    == BindingSource::CombinedTextureSampler {
-                        texture,
-                        sampler: c,
-                    }
-            })
-            .expect("binding")
-    };
-    assert_eq!(by(runtime).immutable_sampler, None);
-    let baked = by(constexpr).immutable_sampler.expect("immutable sampler");
+    let va = artifact(vs, None);
+    let (plain, planes) = (artifact(fs(false), None), artifact(fs(true), None));
+    let l = link(&[&va, &plain], &render(), &p).expect("link");
+    assert_eq!(l.layout.sets.len(), 2);
+    let l = link(&[&va, &planes], &render(), &p).expect("link");
+    assert_eq!(l.layout.sets.len(), 3);
+    let set2 = &l.layout.sets[2];
+    assert_eq!(set2.set, SECOND_PLANE_SET);
     assert_eq!(
-        Some(baked),
-        crate::lower::sampler::constexpr_desc(words, constexpr.sampler_use(), &p).ok()
+        set2.flags,
+        vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
     );
-    assert_eq!(baked.compare.is_some(), constexpr.compare);
-}
-
-/// A combined image-sampler descriptor type on any other symbol, or the combined symbol with any
-/// other type, is a contract violation.
-#[test]
-fn combined_descriptors_and_symbols_must_agree() {
-    let p = profile("moltenvk-m3");
-    let k = Stage::Kernel;
-    for d in [
-        StageDescriptor::new(
-            res(k, ResourceKind::Texture, 0),
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            1,
+    let got: Vec<_> = (set2.bindings.iter())
+        .map(|b| (b.binding, b.ty, b.count, b.stages, b.source, b.flags))
+        .collect();
+    let flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+    let all = vk::ShaderStageFlags::ALL;
+    let want = (
+        0,
+        T::SAMPLED_IMAGE,
+        IDENTITY_TEXTURES,
+        all,
+        BindingSource::IdentityArray,
+        flags,
+    );
+    assert_eq!(got, [want]);
+    assert_eq!(l.layout.sets[1].bindings.len(), 7);
+    assert_eq!(
+        l.table.bindings[&res(fr, ResourceKind::Heap(plane), 0)],
+        (SECOND_PLANE_SET, 0)
+    );
+    assert_eq!(
+        l.table.bindings[&res(fr, ResourceKind::Heap(sampled), 0)],
+        (1, 0)
+    );
+    let mut below = crate::pipeline::testing::description("amd-780m-radv").expect("profile");
+    below
+        .limits
+        .max_per_stage_descriptor_update_after_bind_sampled_images = 196_608;
+    let below = (crate::device::Device::from_queries(below).expect("device"))
+        .profile()
+        .clone();
+    assert!(!below.second_planes());
+    let refused = link(&[&va, &planes], &render(), &below);
+    let limit = VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages;
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::Unsupported(u)) if u.feature == Feature::DescriptorCount
+                && format!("{:?}", u.needs).contains(&format!("{limit:?}"))
         ),
-        StageDescriptor::new(
-            res(k, combined_kind(), 0),
-            vk::DescriptorType::SAMPLED_IMAGE,
-            1,
-        ),
-    ] {
-        let a = artifact(iface(k, vec![d], vec![]), None);
-        assert!(matches!(
-            link(&[&a], &LinkInputs::compute(), &p),
-            Err(Error::Internal(_))
-        ));
-    }
+        "{:?}",
+        refused.err()
+    );
 }
 
 // ---- Stage-interface locations ----
@@ -1118,8 +1266,8 @@ pub(super) fn io_stage(stage: Stage, io: StageIo) -> FunctionArtifact {
 /// function numbers its inputs in declaration order.
 #[test]
 fn locations_follow_the_stage_io_contract() {
-    // The identity domains, where the attributes are fixed function and so take locations.
-    let p = identity_profile("moltenvk-m3");
+    // The attributes are fixed function and so take locations.
+    let p = profile("moltenvk-m3");
     let f4 = io_ty(IoNumeric::Float, 4);
     let u1 = io_ty(IoNumeric::Uint, 1);
     let vs = io_stage(
@@ -1198,12 +1346,15 @@ fn locations_follow_the_stage_io_contract() {
     let alone = link(&[&fs], &LinkInputs::standalone(), &p).expect("alone");
     assert_eq!(alone.table.locations[&key("c")], (0, 0));
     assert_eq!(alone.table.locations[&key("a")], (1, 0));
-    // A missing producer or a type mismatch is Metal's link error.
-    for input in [varying("zz", f4, SMOOTH), varying("c", f4, SMOOTH)] {
+    // A missing producer or a type mismatch is Metal's link error, naming which.
+    for (input, cause) in [
+        (varying("zz", f4, SMOOTH), VaryingCause::KeyUnwritten),
+        (varying("c", f4, SMOOTH), VaryingCause::NumericClass),
+    ] {
         let fs = io_stage(Stage::Fragment, stage_io(vec![input], vec![]));
         assert_eq!(
             link(&[&vs, &fs], &render(), &p).unwrap_err(),
-            Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+            unmatched(Needs::NotRepresentable, cause)
         );
     }
 }
@@ -1371,6 +1522,53 @@ fn varyings_pack_into_components_when_the_limits_need_it() {
                 available: 4
             }]])
         ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A post-tessellation vertex function's outputs are an evaluation shader's, so they must fit
+/// `maxTessellationEvaluationOutputComponents / 4` locations (the Vulkan specification's table of
+/// shader input and output locations), not the vertex limit. Three four-component varyings, which
+/// no packing shares, take three locations: they link where the evaluation limit holds them and
+/// the vertex limit does not, and are refused naming the evaluation limit where it does not.
+#[test]
+fn an_evaluation_stage_s_outputs_fit_the_evaluation_output_limit() {
+    let mut p = profile("moltenvk-m3");
+    let f4 = io_ty(IoNumeric::Float, 4);
+    let names = ["a", "b", "c"];
+    let outputs = names.iter().map(|&n| varying(n, f4, None)).collect();
+    let inputs = names.iter().map(|&n| varying(n, f4, SMOOTH)).collect();
+    let mut es = io_stage(Stage::Vertex, stage_io(vec![], outputs));
+    es.interface.tessellation = Some(crate::pipeline::interface::TessellationStage::new(
+        crate::pipeline::interface::PatchDomain::Triangle,
+        3,
+    ));
+    let fs = io_stage(Stage::Fragment, stage_io(inputs, vec![]));
+    p.edit(|x| {
+        x.limits.max_vertex_output_components = 2 * 4;
+        x.limits.max_tessellation_evaluation_output_components = 3 * 4;
+        x.limits.max_fragment_input_components = 3 * 4;
+    });
+    let placed = varyings::assign(&[&es, &fs], &p).expect("within the evaluation limit");
+    for (n, &name) in names.iter().enumerate() {
+        assert_eq!(placed[&key(name)], (n as u32, 0), "{name}");
+    }
+    p.edit(|x| {
+        x.limits.max_vertex_output_components = 3 * 4;
+        x.limits.max_tessellation_evaluation_output_components = 2 * 4;
+    });
+    match varyings::assign(&[&es, &fs], &p) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::InterfaceComponents);
+            assert_eq!(
+                u.needs,
+                crate::error::Needs::AnyOf(vec![vec![Capability::Limit {
+                    limit: VkLimit::MaxTessellationEvaluationOutputComponents,
+                    required: 12,
+                    available: 8
+                }]])
+            );
+        }
         other => panic!("{other:?}"),
     }
 }

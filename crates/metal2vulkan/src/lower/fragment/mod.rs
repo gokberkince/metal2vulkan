@@ -4,15 +4,16 @@
 //!   `discard::plan` (demote, predication, or a terminator, from the language version, forward
 //!   reachability, and the profile). A predicated site sets the `Private bool discarded` this
 //!   family declares, and [`emit_return`] kills a discarded invocation before `OpReturn`.
-//! - **Framebuffer fetch** (`[[color(n)]]` inputs): each color index is one input attachment
-//!   (`color`), read at every use. Compiled for a multisampled pipeline, it reads the invocation's
-//!   own sample at `SampleId`, which runs the function once per covered sample, as Metal does.
+//! - **Framebuffer fetch** (`[[color(n)]]` inputs): each color index is read through the element
+//!   of the sampled-texture array the consumer pushes for it (`color`), at every use. Compiled for
+//!   a multisampled pipeline, it reads the invocation's own sample at `SampleId`, which runs the
+//!   function once per covered sample, as Metal does.
 //! - **Raster order groups** (`rog`): a function that names a group runs its body as a function
 //!   called from `main` between `Begin/EndInvocationInterlockEXT` ([`wrap_entry`], the
 //!   entry-wrapper hook of `lower::emit`); inside it a discard only records `discarded`, and `main`
 //!   kills after the critical section.
 //! - **Imageblocks**: an `[[imageblock_data]]` input or output is not implemented
-//!   (`Unsupported{Imageblocks, NotImplemented}`).
+//!   (`Unsupported{Imageblocks, NotImplemented}`, `ImageblockCause::FragmentData`).
 //! - **Sample count** (`get_num_samples`): Metal's header spells `get_num_samples()` as the call
 //!   with operand 0, the pipeline's rasterization sample count. It reads the `SpecKey::SampleCount`
 //!   specialization constant (`RuntimeFact::SampleCount`, default 1), which the binder sets to the
@@ -43,6 +44,7 @@ mod color;
 mod coverage;
 mod discard;
 pub(crate) mod fetch;
+pub(crate) mod input;
 mod interpolate;
 mod logic;
 mod rog;
@@ -57,7 +59,7 @@ use crate::air::intrinsics::{AirIntrinsic, Fragment};
 use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value};
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
-use crate::error::{Attachment, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{form_on, Form};
 use crate::lower::arith::ops;
 use crate::lower::emit::{EmitCx, FamilyDecls};
@@ -101,6 +103,14 @@ pub enum FragmentStrategy {
     IsHelperThread,
     /// An interpolation function of an `interpolant` (`stage_io::interpolate`).
     Interpolate(crate::lower::stage_io::InterpolantRead),
+    /// A read at a constant sample or offset where some of the quad may have left: made at the
+    /// function's entry, where every invocation of the quad runs, and held there
+    /// (`FragmentPlan::hoisted`); the site emits nothing.
+    Hoisted,
+    /// A read at a run-time sample index where some of the quad may have left: the element
+    /// `index & (n - 1)` of the interpolant's array, which the entry fills at every sample of
+    /// the pipeline (`stage_io::interpolate_at_every_sample`).
+    AtEverySample(crate::lower::stage_io::InterpolantRead),
 }
 
 impl FamilyStrategy for FragmentStrategy {
@@ -110,6 +120,8 @@ impl FamilyStrategy for FragmentStrategy {
             FragmentStrategy::NumSamples(_) => "fragment.num_samples",
             FragmentStrategy::IsHelperThread => "fragment.is_helper_thread",
             FragmentStrategy::Interpolate(_) => "fragment.interpolate",
+            FragmentStrategy::Hoisted => "fragment.interpolate_hoisted",
+            FragmentStrategy::AtEverySample(_) => "fragment.interpolate_at_every_sample",
         })
     }
 
@@ -125,6 +137,11 @@ impl FamilyStrategy for FragmentStrategy {
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
             FragmentStrategy::Interpolate(_) => 32,
+            // The read at entry: an offset's move and clamp, or the read itself.
+            FragmentStrategy::Hoisted => 32,
+            // The index's mask, the element's chain and load; the entry's reads at every sample,
+            // charged once a site.
+            FragmentStrategy::AtEverySample(_) => 96,
         }
     }
 }
@@ -145,6 +162,10 @@ pub struct FragmentPlan {
     pub terminate_invocation: bool,
     /// The function asks whether its thread is a helper (`IsHelperThread`).
     pub helper_queries: bool,
+    /// The interpolation reads at a constant sample or offset where some of the quad may have
+    /// left (`FragmentStrategy::Hoisted`), by instruction: [`emit_entry`] makes each in the
+    /// function's first block, where every invocation of the quad runs, and holds its value.
+    pub hoisted: BTreeMap<InstId, crate::lower::stage_io::InterpolantRead>,
     /// Every used color input (framebuffer fetch), in parameter order.
     pub colors: Vec<ColorInput>,
     /// The color attachments the function reads through the set-1 sampled-texture array's element
@@ -152,6 +173,20 @@ pub struct FragmentPlan {
     /// (`color`), by index: the class of the element's
     /// image, whose array the texture family declares (`texture::declare`).
     pub texture_fetches: BTreeMap<u32, crate::pipeline::sym::ImageHandleClass>,
+    /// The colors of `texture_fetches` whose alpha the function reads from the attachment's alpha
+    /// plane (`RGB10A8_2P_XR10`), through the second-plane array's element the consumer pushes
+    /// for each (`PushField::FetchedPlane`), whose array the texture family declares.
+    pub plane_fetches: BTreeSet<u32>,
+    /// The colors of `texture_fetches` the function reads in place through their input
+    /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
+    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
+    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
+    /// element's view's components do.
+    pub in_place_colors: BTreeMap<u32, bool>,
+    /// Every input attachment the function declares, by color, with its image's numeric class:
+    /// those of `in_place_colors` and those its in-place texture slots may read
+    /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
+    pub inputs: BTreeMap<u32, crate::pipeline::sym::SampledType>,
     /// The function is in a raster order group: its body runs inside this interlock mode's
     /// critical section, called from the entry [`wrap_entry`] builds.
     pub interlock: Option<ExecMode>,
@@ -289,8 +324,6 @@ pub struct Declared {
     /// The `HelperInvocation` input the whole-quad exits and helper queries where no discard
     /// demotes read.
     pub helper: Option<GlobalId>,
-    /// The input attachment of each color index read.
-    pub attachments: BTreeMap<u32, GlobalId>,
     /// The `Private u32` holding the sample of the loop's pass over the covered samples.
     pub loop_sample: Option<GlobalId>,
     /// The `Private u32` copy of the `SampleMask` input's word, which the entry stores before it
@@ -298,8 +331,8 @@ pub struct Declared {
     pub coverage_copy: Option<GlobalId>,
 }
 
-/// Declare the fragment family's module-scope objects and modes: the discard predicate, the
-/// input attachments, and the interlock mode of a function in a raster order group.
+/// Declare the fragment family's module-scope objects and modes: the discard predicate and the
+/// interlock mode of a function in a raster order group.
 pub fn declare(
     mb: &mut ModuleBuilder,
     plan: &Plan,
@@ -322,12 +355,6 @@ pub fn declare(
         let bool_ = mb.ty(SType::Bool)?;
         d.helper = Some(mb.builtin(crate::spv::BuiltIn::HelperInvocation, IoDir::Input, bool_)?);
     }
-    d.attachments = color::declare(
-        mb,
-        &fp.colors,
-        fp.fetch_sample.is_some(),
-        &fp.texture_fetches,
-    )?;
     d.loop_sample = coverage::declare(mb, plan)?;
     if wraps_body(fp) && sample_mask_input(plan).is_some() {
         let u32_ = mb.ty(SType::Int {
@@ -410,7 +437,7 @@ pub(super) fn load_coverage(
 /// input is not implemented.
 pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
     if let ParamRole::Imageblock(_) = &b.role {
-        return Err(Unsupported::not_implemented(Feature::Imageblocks).into());
+        return Err(Unsupported::imageblocks(ImageblockCause::FragmentData).into());
     }
     let c = color::select_param(cx, b).map_err(|e| match b.role {
         ParamRole::ColorInput {
@@ -438,7 +465,25 @@ pub fn loops_samples(cx: &SelectCx<'_>) -> bool {
 /// The work before the body, in the function's first block: place the fragment's tile in the
 /// pass's tile memory.
 pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    crate::lower::access::tile_memory::emit_entry(cx, fb)
+    crate::lower::access::tile_memory::emit_entry(cx, fb)?;
+    // The reads where some of the quad may have left, made here, where every invocation of the
+    // quad runs, before any instruction of the body.
+    let hoisted: Vec<_> = cx
+        .plan
+        .families
+        .fragment
+        .hoisted
+        .iter()
+        .map(|(&at, &read)| (at, read))
+        .collect();
+    for (at, read) in hoisted {
+        let Some(result) = cx.plan.values.inst(at) else {
+            return Err(cx.fail(format!("{at:?} is out of range")));
+        };
+        let x = crate::lower::stage_io::interpolate(cx, fb, &read)?;
+        cx.hold(result, x);
+    }
+    crate::lower::stage_io::read_interpolants_at_every_sample(cx, fb)
 }
 
 /// The value of parameter `b` in its lowered representation, read by an instruction or a
@@ -651,7 +696,7 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
         Callee::Air {
             op: AirIntrinsic::Interpolate(i),
             ..
-        } => return interpolate::select(cx, i, &call.args),
+        } => return interpolate::select(cx, at, i, &call.args),
         _ => return Err(cx.invariant("a call routed to the fragment family is no fragment op")),
     };
     match op {
@@ -718,6 +763,16 @@ pub fn emit(
                 return Err(cx.fail(format!("{at:?} is out of range")));
             };
             let x = crate::lower::stage_io::interpolate(cx, fb, read)?;
+            cx.define(result, x);
+            Ok(())
+        }
+        // `emit_entry` made the read and holds its value.
+        FragmentStrategy::Hoisted => Ok(()),
+        FragmentStrategy::AtEverySample(read) => {
+            let Some(result) = cx.plan.values.inst(at) else {
+                return Err(cx.fail(format!("{at:?} is out of range")));
+            };
+            let x = crate::lower::stage_io::interpolate_at_every_sample(cx, fb, read)?;
             cx.define(result, x);
             Ok(())
         }

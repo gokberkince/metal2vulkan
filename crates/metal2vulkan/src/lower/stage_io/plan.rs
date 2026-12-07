@@ -7,15 +7,18 @@ use crate::air::abi::{
     AbiInt, Builtin, DepthQualifier, Interpolation as AirInterp, OutputBinding, OutputRole,
     ParamBinding, ParamRole, PatchInput, Sampling as AirSampling, Stage as AirStage, Varying,
 };
-use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, InterpolateAt};
+use crate::air::intrinsics::{AirIntrinsic, InterpolateAt};
 use crate::air::ir::{ArgIdx, Callee, InstKind, Type, TypeId as AirTypeId, Value};
 use crate::device::requirements::{VkExtension, VkFeature, VkLimit, VkProperty};
-use crate::error::{Attachment, Capability, Error, Feature, Unsupported};
+use crate::error::{
+    Attachment, Capability, Error, Feature, ImageblockCause, StageIoCause, TessellationCause,
+    Unsupported,
+};
 use crate::lower::arith::legal::{form_on, refuse_bfloat_color, refuse_int64_interface};
 use crate::lower::arith::{Form, Held};
 use crate::lower::select::SelectCx;
 use crate::lower::stage_io::{
-    fetch, not_lowered, AmplifiedOutput, DepthClamp, IoObject, MergedRead, MergedValue,
+    fetch, refuse, AlphaPlane, AmplifiedOutput, DepthClamp, IoObject, MergedRead, MergedValue,
     PlannedOutput, PlannedParam, Returned, RotatedSecond, Source, StageIoPlan,
 };
 use crate::pipeline::artifact::PrecisionNote;
@@ -124,6 +127,67 @@ fn needs(f: Feature, v: VkFeature) -> Error {
     Unsupported::needs(f, Capability::Feature(v)).into()
 }
 
+/// `declared` clip distances fit the device: at most `maxClipDistances`, and, where the depth
+/// range `fold` adds two of its own, at most `maxCombinedClipAndCullDistances` too (no Metal
+/// function writes a cull distance).
+fn clip_distances_fit(cx: &SelectCx<'_>, declared: u32, fold: bool) -> Result<(), Error> {
+    let limits = cx.profile.fields().limits;
+    let mut bounds = vec![(VkLimit::MaxClipDistances, limits.max_clip_distances)];
+    if fold {
+        bounds.push((
+            VkLimit::MaxCombinedClipAndCullDistances,
+            limits.max_combined_clip_and_cull_distances,
+        ));
+    }
+    match bounds.into_iter().find(|&(_, bound)| declared > bound) {
+        Some((past, bound)) => Err(limit(
+            Feature::ClipDistance,
+            past,
+            u64::from(declared),
+            bound,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The depth range fold of a vertex function compiled under `LoweringInputs::depth_range_fold`
+/// that stores its position (`DepthFold`): its two clip distances follow its own, or are the
+/// whole of a `ClipDistance` it declares for them, and it reads `PushField::DepthRangeFold`. A
+/// function that stores no position has nothing to fold.
+fn depth_range_fold(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    let Some(position) = cx.families.stage_io.invariant else {
+        return Ok(());
+    };
+    let (clip, first) = match cx.families.stage_io.own_clip {
+        Some(own) => own,
+        None => {
+            if !cx.profile.fields().fragment.clip_distance {
+                return Err(needs(Feature::ClipDistance, VkFeature::ShaderClipDistance));
+            }
+            clip_distances_fit(cx, 2, true)?;
+            let object = builtin(
+                &mut cx.families.stage_io,
+                B::ClipDistance,
+                IoDir::Output,
+                Shape::F32Array(2),
+                StageBuiltin::ClipDistance { count: 2 },
+            );
+            (object, 0)
+        }
+    };
+    cx.facts.insert(RuntimeFact::DepthRangeFold);
+    cx.push.insert(PushField::DepthRangeFold);
+    // The fold's z is the device's arithmetic, not Metal's viewport transform's rounding: on
+    // every function compiled under it, whatever the range.
+    cx.precision.insert(PrecisionNote::DeviceArithmetic);
+    cx.families.stage_io.depth_fold = Some(super::DepthFold {
+        position,
+        clip,
+        first,
+    });
+    Ok(())
+}
+
 fn limit(f: Feature, limit: VkLimit, required: u64, available: u32) -> Error {
     Unsupported::needs(
         f,
@@ -145,7 +209,7 @@ pub(super) fn io_form(cx: &SelectCx<'_>, ty: AirTypeId) -> Result<Form, Error> {
     match f.held {
         Held::Int { container: 32, .. } => Ok(f),
         Held::Float(ff) if ff.container() == 32 => Ok(f),
-        _ => Err(not_lowered()),
+        _ => Err(refuse(StageIoCause::InterfaceType)),
     }
 }
 
@@ -184,7 +248,7 @@ fn color_type(cx: &SelectCx<'_>, attachment: u32, f: Form) -> Result<IoType, Err
         return Ok(ty);
     }
     if ty.source_bits != 32 {
-        return Err(not_lowered());
+        return Err(refuse(StageIoCause::NarrowSignedColor));
     }
     Ok(IoType {
         numeric: IoNumeric::Sint,
@@ -212,7 +276,7 @@ fn user(
         matches!(x, IoObject::User { key: k, dir: d, .. } if *k == key && *d == dir) && *x != o
     });
     if clash {
-        return Err(not_lowered());
+        return Err(refuse(StageIoCause::DuplicateKey));
     }
     Ok(sp.object(o))
 }
@@ -269,7 +333,7 @@ fn builtin_through(
 fn int_scalar(f: Form) -> Result<(), Error> {
     match (f.held, f.lanes) {
         (Held::Int { container: 32, .. }, 1) => Ok(()),
-        _ => Err(not_lowered()),
+        _ => Err(refuse(StageIoCause::BuiltinType)),
     }
 }
 
@@ -277,7 +341,7 @@ fn int_scalar(f: Form) -> Result<(), Error> {
 fn float_lanes(f: Form, lanes: u8) -> Result<(), Error> {
     match f.held {
         Held::Float(ff) if ff.container() == 32 && f.lanes == lanes => Ok(()),
-        _ => Err(not_lowered()),
+        _ => Err(refuse(StageIoCause::BuiltinType)),
     }
 }
 
@@ -462,9 +526,9 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
 /// return, the interpolant's: every use of the parameter must be the interpolant operand of an
 /// `air.interpolate_*` call, all of one result type. Any other use (a `select` or `phi` choosing
 /// the interpolant at run time, a store, a call, another operand) is not lowered
-/// (`Feature::PullModelInterpolation`). A sample or offset read outside the function's first
-/// block, or after a discard there, where some of the quad's invocations may have left the control
-/// flow, is not lowered on any device (`Feature::DivergentInterpolation`).
+/// (`Feature::PullModelInterpolation`). Where a read at a sample or an offset lies, and so whether
+/// it is made at the entry or refused (`Feature::DivergentInterpolation`), is the fragment
+/// family's (`lower::fragment`'s `interpolate`).
 pub(super) fn interpolant_reads(
     cx: &SelectCx<'_>,
     param: u32,
@@ -472,24 +536,15 @@ pub(super) fn interpolant_reads(
     let arg = Value::Arg(ArgIdx::new(param));
     let refused =
         || -> Error { Unsupported::not_implemented(Feature::PullModelInterpolation).into() };
-    let first_block_end = cx.body.blocks.values().next().map(|b| b.end);
-    let mut discarded = false;
     let mut reads = BTreeSet::new();
     let mut ty = None;
-    for (id, inst) in cx.body.insts.iter() {
+    for inst in cx.body.insts.values() {
         let read = match &inst.kind {
             InstKind::Call(call) => match &call.callee {
                 Callee::Air {
                     op: AirIntrinsic::Interpolate(i),
                     ..
                 } => Some((i, call.args.first() == Some(&arg))),
-                Callee::Air {
-                    op: AirIntrinsic::Fragment(AirFragment::Discard),
-                    ..
-                } => {
-                    discarded |= first_block_end.is_some_and(|end| id < end);
-                    None
-                }
                 _ => None,
             },
             _ => None,
@@ -504,11 +559,6 @@ pub(super) fn interpolant_reads(
         };
         if uses != 1 {
             return Err(refused());
-        }
-        if matches!(i.at, InterpolateAt::Sample | InterpolateAt::Offset)
-            && (discarded || first_block_end.is_none_or(|end| id >= end))
-        {
-            return Err(Unsupported::not_implemented(Feature::DivergentInterpolation).into());
         }
         if ty.is_some_and(|t| t != inst.ty) {
             return Err(refused());
@@ -599,7 +649,7 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
         }
         (ParamRole::VertexInput { location }, Stage::Vertex) => {
             let AbiInt::Const(index) = location.index else {
-                return Err(not_lowered());
+                return Err(cx.invariant("an attribute location canonicalization left unresolved"));
             };
             let entry = cx
                 .inputs
@@ -632,7 +682,7 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
             let mut ty = io_type(f);
             if entry == Some(VertexFetch::SignedFixedFunction) {
                 if f.is_float() {
-                    return Err(not_lowered());
+                    return Err(refuse(StageIoCause::AttributeClass));
                 }
                 ty.numeric = IoNumeric::Sint;
             }
@@ -957,7 +1007,7 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
             }
         }
         (ParamRole::PatchInput(PatchInput::ControlPoints { .. } | PatchInput::Patch { .. }), _) => {
-            return Err(Unsupported::not_implemented(Feature::Tessellation).into())
+            return Err(Unsupported::tessellation(TessellationCause::PatchInterface).into())
         }
         _ => return Err(cx.invariant("a stage-IO parameter of another stage")),
     };
@@ -1014,11 +1064,13 @@ fn zeroed_output(
         )
     });
     if reads {
-        return Err(not_lowered());
+        return Err(refuse(StageIoCause::ZeroedColorInput));
     }
     // What Metal stores into an extended-range attachment the pipeline lacks is unmeasured (its
     // tile holds decoded values, not the raw texel's bytes).
-    if crate::metal::format::ExtendedRange::of(format).is_some() {
+    if crate::metal::format::ExtendedRange::of(format).is_some()
+        || crate::metal::format::extended_unorm(format)
+    {
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }
     cx.facts.insert(RuntimeFact::ZeroedColor { color, format });
@@ -1052,7 +1104,7 @@ fn zeroed_output(
             },
         ),
         // A 64-bit color format (`RG32Uint` read as one `ulong`) is no attachment's.
-        Some(SampledType::Uint64) | None => return Err(not_lowered()),
+        Some(SampledType::Uint64) | None => return Err(refuse(StageIoCause::ZeroedColorFormat)),
     };
     let form = Form { held, lanes: 4 };
     let io = IoType {
@@ -1307,7 +1359,7 @@ fn rotated_second(
         .iter()
         .any(|l| matches!(l, FactorLane::Output(m) if *m >= form.lanes))
     {
-        return Err(not_lowered());
+        return Err(refuse(StageIoCause::RotatedFactorLane));
     }
     let io = color_type(cx, attachment, form)?;
     let key = VaryingKey::color(attachment, 1);
@@ -1338,6 +1390,62 @@ fn rotated_second(
             form,
         },
         lanes,
+    })
+}
+
+/// The output a fragment function writes beside its first output, the returned field `field` of
+/// form `form`, to the alpha plane of the `RGB10A8_2P_XR10` attachment `e`
+/// (`ExtendedUnormColor::plane`): an output variable of four `float`s at the plane's Vulkan color
+/// attachment, which the interface lists as a color output there.
+fn alpha_plane(
+    cx: &mut SelectCx<'_>,
+    (field, form): (u32, Form),
+    e: crate::pipeline::lower_inputs::ExtendedUnormColor,
+) -> Result<AlphaPlane, Error> {
+    let Some(place) = e.plane else {
+        return Err(cx.invariant("an alpha plane without its place"));
+    };
+    let limits = cx.profile.fields().limits;
+    if place >= limits.max_fragment_output_attachments {
+        return Err(limit(
+            Feature::InterfaceComponents,
+            VkLimit::MaxFragmentOutputAttachments,
+            u64::from(place) + 1,
+            limits.max_fragment_output_attachments,
+        ));
+    }
+    let io = IoType {
+        numeric: IoNumeric::Float,
+        components: 4,
+        source_bits: 32,
+    };
+    let key = VaryingKey::color(place, 0);
+    let sp = &mut cx.families.stage_io;
+    let object = user(sp, key.clone(), IoDir::Output, io, IoDecor::default())?;
+    push_var(
+        &mut sp.interface.outputs,
+        IoVariable {
+            key,
+            role: IoRole::Color {
+                attachment: place,
+                index: 0,
+            },
+            ty: io,
+        },
+    );
+    cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
+    Ok(AlphaPlane {
+        field,
+        form,
+        link: Link {
+            object,
+            place: Place::Whole,
+            form: Form {
+                held: Held::Float(crate::lower::arith::FloatFmt::F32),
+                lanes: 4,
+            },
+        },
+        e,
     })
 }
 
@@ -1503,16 +1611,21 @@ fn first_vertex(cx: &mut SelectCx<'_>) -> super::FirstVertex {
 /// [`super::PrimitiveIdStore`]): its varying, the vertex index it divides, the draw's first
 /// vertex (the `BaseVertex` builtin with `shaderDrawParameters`, lane 0 of
 /// `PushField::BaseVertexInstance` without, as for `[[base_vertex]]`), and
-/// `PushField::VerticesPerPrimitive`. A post-tessellation vertex function's vertices are the
-/// tessellator's, whose primitive IDs are not built: `NotImplemented(Tessellation)`, as for a
-/// fragment function that reads `[[primitive_id]]` behind one (`link::tessellation`). A form
-/// that reads its draw's indices at their address ([`captured_index_type`]) draws them as
+/// `PushField::VerticesPerPrimitive`. A post-tessellation vertex function writes the patch's
+/// position, its patch input (`lower::tessellation`), which Metal's `[[primitive_id]]` behind it
+/// is: the patch's position in its draw, patch start included, the same in every instance and at
+/// every triangle the tessellator makes of the patch, with or without a patch index buffer
+/// (measured on an Apple M3 Max).
+/// A form that reads its draw's indices at their address ([`captured_index_type`]) draws them as
 /// `index count` vertices from vertex 0: its first vertex is 0
 /// ([`super::FirstVertex::Zero`]). The private list form draws its list from its first vertex,
 /// as a draw without indices does.
 fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if matches!(cx.entry.ep.stage, AirStage::Vertex { patch: Some(_) }) {
-        return Err(Unsupported::not_implemented(Feature::Tessellation).into());
+        crate::lower::tessellation::read_patch_position(cx)?;
+        let object = primitive_id(&mut cx.families.stage_io, IoDir::Output)?;
+        cx.families.stage_io.primitive_id = Some(super::PrimitiveIdStore::Patch { object });
+        return Ok(());
     }
     cx.push.insert(PushField::VerticesPerPrimitive);
     let first = match captured_index_type(cx).is_some() && !listed(cx) {
@@ -1528,7 +1641,7 @@ fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         StageBuiltin::VertexIndex,
     );
     let object = primitive_id(sp, IoDir::Output)?;
-    sp.primitive_id = Some(super::PrimitiveIdStore {
+    sp.primitive_id = Some(super::PrimitiveIdStore::Vertex {
         vertex,
         first,
         object,
@@ -1544,14 +1657,14 @@ fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 /// `float` or `float2` reads the leading weights, a `float3` all three ([`Place::Weights`]).
 fn barycentric_read(i: AirInterp, f: Form, rotated: bool) -> Result<(bool, Place), Error> {
     let AirInterp::Smooth { perspective, .. } = i else {
-        return Err(not_lowered());
+        return Err(refuse(StageIoCause::BuiltinInterpolation));
     };
     let place = match f.held {
         Held::Float(ff) if ff.container() == 32 && (1..=3).contains(&f.lanes) => Place::Weights {
             lanes: f.lanes,
             rotated,
         },
-        _ => return Err(not_lowered()),
+        _ => return Err(refuse(StageIoCause::BuiltinType)),
     };
     Ok((perspective, place))
 }
@@ -1767,7 +1880,7 @@ fn input_builtin(
         }
         Bi::AmplificationCount => return Err(cx.invariant("an amplification count as a builtin")),
         Bi::PositionInPatch | Bi::PatchId => {
-            return Err(Unsupported::not_implemented(Feature::Tessellation).into())
+            return Err(Unsupported::tessellation(TessellationCause::PatchInterface).into())
         }
         Bi::Position(i) if !vertex => {
             // Metal's fragment position is the pixel-center, non-perspective position; another
@@ -1778,7 +1891,7 @@ fn input_builtin(
                     sampling: AirSampling::Center,
                     ..
                 }) => {}
-                Some(_) => return Err(not_lowered()),
+                Some(_) => return Err(refuse(StageIoCause::BuiltinInterpolation)),
             }
             float_lanes(f, 4)?;
             (
@@ -1902,7 +2015,7 @@ fn input_builtin(
                 None,
             )
         }
-        _ => return Err(not_lowered()),
+        _ => return Err(refuse(StageIoCause::ForeignBuiltin)),
     })
 }
 
@@ -1988,6 +2101,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     // The first outputs to rotated attachments whose blend reads a second output the rotation
     // needs: the attachment, the returned field and its form.
     let mut seconds = Vec::new();
+    // The first outputs to `RGB10A8_2P_XR10` attachments, whose alpha planes take outputs of
+    // their own: the attachment, the returned field and its form.
+    let mut planes = Vec::new();
     for (o, ty) in outputs.iter().zip(tys) {
         if matches!(o.role, OutputRole::PointSize) {
             point_size = true;
@@ -2025,13 +2141,18 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             refuse_bfloat_color(cx.entry, ty)?;
             // A `half` output to an attachment the pipeline has: Metal may carry its last
             // operation at `float` precision into the blend and the format's conversion, where
-            // the function rounds it to `half` first (`arith::output_precision`).
+            // the function rounds it to `half` first (`arith::output_precision`); not where it
+            // stores the word Metal's store rounds from the `float` its conversion reads.
             if let OutputRole::RenderTarget {
                 attachment: AbiInt::Const(color),
+                index,
                 ..
             } = o.role
             {
-                if half_color(cx.entry, ty) && !unattached.contains(&color) {
+                if half_color(cx.entry, ty)
+                    && !unattached.contains(&color)
+                    && !super::word_color::stores_metals_word(cx, color, (index, o.field))
+                {
                     crate::lower::arith::output_precision::note_half_output(cx, color);
                 }
                 // A `float` output of a module without fast math: the pipeline decides by the
@@ -2092,7 +2213,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
         // An imageblock output is not implemented.
         if let OutputRole::ImageblockData(_) = &o.role {
-            return Err(Unsupported::not_implemented(Feature::Imageblocks).into());
+            return Err(Unsupported::imageblocks(ImageblockCause::FragmentData).into());
         }
         // A stencil output on a device without stencil export is no output: each return keeps
         // the fragment only where the output holds the bit the draw pushes, and the consumer
@@ -2117,7 +2238,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             if !dropped.is_empty() || !unattached.is_empty() || !cx.inputs.zeroed_colors.is_empty()
             {
                 let AbiInt::Const(color) = attachment else {
-                    return Err(not_lowered());
+                    return Err(cx.invariant("an attachment canonicalization left unresolved"));
                 };
                 if dropped.contains(color) || cx.inputs.zeroed_colors.contains_key(color) {
                     continue;
@@ -2268,6 +2389,28 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             }
             _ => false,
         };
+        // A `BGR10_XR` or `BGRA10_XR` attachment whose blend reads a second output the codes need
+        // (`LoweringInputs::rotated_factors`) takes it beside the first output.
+        if let OutputRole::RenderTarget {
+            attachment: AbiInt::Const(attachment),
+            index: 0,
+            ..
+        } = o.role
+        {
+            if cx.stage == Stage::Fragment
+                && cx.inputs.extended_unorm_colors.contains_key(&attachment)
+                && link.form.float_fmt().is_some()
+            {
+                if let Some(&lanes) = cx.inputs.rotated_factors.get(&attachment) {
+                    seconds.push((attachment, o.field, link.form, lanes));
+                }
+                if let Some(&e) =
+                    (cx.inputs.extended_unorm_colors.get(&attachment)).filter(|e| e.plane.is_some())
+                {
+                    planes.push((attachment, o.field, link.form, e));
+                }
+            }
+        }
         let added = raw.and_then(|(_, _, field)| offset(field));
         cx.families.stage_io.outputs.push(PlannedOutput {
             field: o.field,
@@ -2303,6 +2446,11 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             .map_err(|e| e.at_attachment(Attachment::Color(attachment)))?;
         cx.families.stage_io.rotated_seconds.push(second);
     }
+    for (attachment, field, form, e) in planes {
+        let plane = alpha_plane(cx, (field, form), e)
+            .map_err(|e| e.at_attachment(Attachment::Color(attachment)))?;
+        cx.families.stage_io.alpha_planes.push(plane);
+    }
     // A stencil output drawn by bits runs the function once more for each bit, so a color it
     // writes is written again: kept to one write only with blending and the logic operation off
     // on every attachment and no color read, which is not built.
@@ -2328,12 +2476,15 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if cx.inputs.region_viewports && cx.stage == Stage::Vertex {
         region_viewport(cx, &outputs, returned)?;
     }
+    if cx.inputs.depth_range_fold && cx.stage == Stage::Vertex {
+        depth_range_fold(cx)?;
+    }
     // The primitive ID a fragment function reads from its varying.
     if cx.inputs.primitive_id_varying && cx.stage == Stage::Vertex {
         primitive_id_output(cx)?;
     }
     if cx.inputs.indirect_range && cx.stage == Stage::Vertex {
-        indirect_range(cx)?;
+        indirect_range(cx);
     }
     // The pass's colors the pipeline lacks, which plain Metal zeroes where a draw covers them.
     if cx.stage == Stage::Fragment {
@@ -2412,50 +2563,23 @@ fn indices_feature(cx: &SelectCx<'_>) -> Feature {
 /// Plan the execution range test of a vertex function compiled under
 /// `LoweringInputs::indirect_range` ([`super::StageIoPlan::indirect_range`]): its range's address
 /// and its command, pushed, and its `Position` output, where it has one. The range is read by
-/// address: a device without device addresses refuses it.
-fn indirect_range(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    let f = cx.profile.fields();
-    if f.buffer_access != crate::device::profile::BufferAccess::Addressed || !f.leaf.int64 {
-        return Err(Unsupported::needs_any_of(
-            Feature::GpuEncodedIndirectCommands,
-            vec![cx.profile.addressed_needs()],
-        )
-        .into());
-    }
+/// address.
+fn indirect_range(cx: &mut SelectCx<'_>) {
     cx.push.insert(PushField::IndirectRange);
     cx.push.insert(PushField::IndirectSequence);
     cx.push.insert(PushField::IndirectBase);
     let sp = &mut cx.families.stage_io;
     sp.indirect_range = Some(sp.invariant);
-    Ok(())
-}
-
-/// Refuse the de-indexed or private list form ([`indices_feature`]) on a device without device
-/// addresses, naming what it needs: the indices are reached by address.
-fn refuse_unaddressed(cx: &SelectCx<'_>) -> Result<(), Error> {
-    if cx.profile.fields().buffer_access != crate::device::profile::BufferAccess::Addressed {
-        return Err(Unsupported::needs_any_of(
-            indices_feature(cx),
-            vec![cx.profile.addressed_needs()],
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Plan the index read of type `ty` of the de-indexed form or the private list form once
 /// ([`super::CapturedIndex`]): its address push field, the de-indexed form's layout, the private
-/// list form's first vertex (as the primitive ID's,
-/// [`first_vertex`]) and its fact, and the vertex index builtin. Refused ([`indices_feature`]) on
-/// a device without device addresses.
-pub(super) fn captured_index(
-    cx: &mut SelectCx<'_>,
-    ty: crate::metal::IndexType,
-) -> Result<(), Error> {
+/// list form's first vertex (as the primitive ID's, [`first_vertex`]) and its fact, and the vertex
+/// index builtin.
+pub(super) fn captured_index(cx: &mut SelectCx<'_>, ty: crate::metal::IndexType) {
     if cx.families.stage_io.captured_index.is_some() {
-        return Ok(());
+        return;
     }
-    refuse_unaddressed(cx)?;
     cx.push.insert(PushField::CaptureIndexAddress);
     let first = match listed(cx) {
         true => {
@@ -2476,7 +2600,6 @@ pub(super) fn captured_index(
         StageBuiltin::VertexIndex,
     );
     sp.captured_index = Some(super::CapturedIndex { vertex, ty, first });
-    Ok(())
 }
 
 /// Plan builtin parameter `b` of AIR type `ty`, a scalar integer, of a vertex function in the
@@ -2495,12 +2618,12 @@ fn captured_param(
     int_scalar(f)?;
     let source = match index {
         Some(index) => {
-            captured_index(cx, index)?;
+            captured_index(cx, index);
             Source::CapturedVertex(f)
         }
         // The private list form's base vertex lies before its list, found from its first vertex.
         None if listed(cx) => {
-            captured_index(cx, crate::metal::IndexType::UInt32)?;
+            captured_index(cx, crate::metal::IndexType::UInt32);
             Source::CapturedBaseVertex(f)
         }
         None => {
@@ -2646,12 +2769,25 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
         OutputRole::VertexOutput(k) if vertex => {
             let f = varying_form(cx, ty)?;
             let key = VaryingKey::user(&k.0);
+            // Widened to the count the pipeline's fragment function reads
+            // (`LoweringInputs::widened_varyings`): `store` writes 0 past the value's lanes.
+            let declared = match cx.inputs.widened_varyings.get(&key) {
+                Some(&n) if n > f.lanes && n <= 4 => IoType {
+                    components: n,
+                    ..io_type(f)
+                },
+                Some(_) => return Err(cx.invariant("a varying widened to no more lanes")),
+                None => io_type(f),
+            };
             let sp = &mut cx.families.stage_io;
             let deco = IoDecor {
                 packed: true,
                 ..IoDecor::default()
             };
-            let object = user(sp, key.clone(), IoDir::Output, io_type(f), deco)?;
+            let object = user(sp, key.clone(), IoDir::Output, declared, deco)?;
+            if declared.components > f.lanes {
+                sp.widened.insert(object);
+            }
             push_var(
                 &mut sp.interface.outputs,
                 IoVariable {
@@ -2660,7 +2796,7 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
                         user: AirUserKey(k.0.clone()),
                         interpolation: None,
                     },
-                    ty: io_type(f),
+                    ty: declared,
                 },
             );
             Link {
@@ -2697,7 +2833,7 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
             let types = cx.entry.module.types();
             let (elem, count, place) = match types.get(ty) {
                 Some(Type::Array { elem, len }) => {
-                    let n = u32::try_from(*len).map_err(|_| not_lowered())?;
+                    let n = u32::try_from(*len).map_err(|_| refuse(StageIoCause::InterfaceType))?;
                     (*elem, n, Place::Spread(n))
                 }
                 _ => (ty, 1, Place::Element0),
@@ -2705,24 +2841,25 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
             if array_size.is_some_and(|a| a != count) || count == 0 {
                 return Err(cx.invariant("a clip distance array of another size"));
             }
-            if count > limits.max_clip_distances {
-                return Err(limit(
-                    Feature::ClipDistance,
-                    VkLimit::MaxClipDistances,
-                    u64::from(count),
-                    limits.max_clip_distances,
-                ));
-            }
+            // Under the depth range fold, two more follow the function's own
+            // (`depth_range_fold`).
+            let fold = cx.inputs.depth_range_fold;
+            let declared = count + if fold { 2 } else { 0 };
+            clip_distances_fit(cx, declared, fold)?;
             let f = io_form(cx, elem)?;
             float_lanes(f, 1)?;
-            out(
+            let link = out(
                 cx,
                 B::ClipDistance,
-                Shape::F32Array(count),
+                Shape::F32Array(declared),
                 place,
                 f,
-                StageBuiltin::ClipDistance { count },
-            )
+                StageBuiltin::ClipDistance { count: declared },
+            );
+            if fold {
+                cx.families.stage_io.own_clip = Some((link.object, count));
+            }
+            link
         }
         OutputRole::RenderTargetArrayIndex | OutputRole::ViewportArrayIndex if vertex => {
             let (index, spirv, contract) = match o.role {
@@ -2751,7 +2888,7 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
             attachment, index, ..
         } if !vertex => {
             let AbiInt::Const(attachment) = *attachment else {
-                return Err(not_lowered());
+                return Err(cx.invariant("an attachment canonicalization left unresolved"));
             };
             let index = *index;
             if index > 1 {
@@ -2782,9 +2919,14 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
             let io = color_type(cx, attachment, f)?;
             // An extended-range attachment's raw texel, through a variable of its raw components,
             // and a word attachment's word; the interface keeps the Metal output's type.
-            let declared = match super::word_color::plan(cx, attachment, index, f)? {
+            let declared = match super::word_color::plan(cx, attachment, (index, o.field), f)? {
                 Some(word) => word,
-                None => super::extended_color::plan(cx, attachment, index, f)?.unwrap_or(io),
+                None => match super::extended_color::plan(cx, attachment, index, f)? {
+                    Some(raw) => raw,
+                    None => {
+                        super::extended_unorm_color::plan(cx, attachment, index, f)?.unwrap_or(io)
+                    }
+                },
             };
             let key = VaryingKey::color(attachment, index);
             let deco = IoDecor {
@@ -3042,3 +3184,6 @@ fn float_color(e: &crate::air::Entry, ty: AirTypeId) -> bool {
     };
     matches!(scalar, Some(Type::Float))
 }
+
+#[cfg(test)]
+mod tests;

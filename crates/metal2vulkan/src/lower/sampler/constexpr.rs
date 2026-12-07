@@ -11,10 +11,9 @@
 //! with a texel depends on the bound pixel format, which an immutable `VK_FILTER_CUBIC_EXT` sampler
 //! cannot follow (and no committed profile has `VK_EXT_filter_cubic`); a gather through a bicubic
 //! sampler ignores the filter, so the `VkSampler` of a bicubic sampler has nearest filters and its
-//! address modes. Pixel coordinates are a sampler property on the Vulkan side only where a binding
-//! reads them through the device's unnormalized sampler (`SamplerUse::unnormalized`, a linear
-//! sample's); elsewhere the shader hands a pixel coordinate over the texture's size to a normalized
-//! `VkSampler` (`lower::sampler`'s pixel coordinates).
+//! address modes. A constexpr sampler's `VkSampler` is normalized whatever its coordinates: the
+//! shader hands a pixel coordinate over the texture's size to it (`lower::sampler`'s pixel
+//! coordinates).
 
 use crate::air::abi::{
     AddressMode, BorderColor, CompareFunction, Coordinates, Filter, MipFilter, Reduction,
@@ -160,32 +159,6 @@ fn address(m: AddressMode) -> SamplerAddressMode {
     }
 }
 
-/// The canonical words of constexpr sampler `words` sampling a texture of address-mode map `map`:
-/// each address mode the map's (`AddressModeMap::constexpr_mode`), as the binder maps a runtime
-/// sampler's, so its immutable sampler and every emulation that reads its modes follow the map. A
-/// mode a constexpr sampler cannot state is `NotImplemented(SamplerAddressMode)`.
-pub fn mapped_words(
-    words: [u64; 2],
-    map: &crate::metal::sampler::AddressModeMap,
-) -> Result<[u64; 2], Error> {
-    let s = state_of(words)?;
-    let to = |m: AddressMode| -> Result<AddressMode, Error> {
-        match map.constexpr_mode(address(m)) {
-            Some(mode) if mode == address(m) => Ok(m),
-            Some(SamplerAddressMode::ClampToEdge) => Ok(AddressMode::ClampToEdge),
-            Some(SamplerAddressMode::Repeat) => Ok(AddressMode::Repeat),
-            Some(SamplerAddressMode::MirrorRepeat) => Ok(AddressMode::MirroredRepeat),
-            _ => Err(Unsupported::not_implemented(Feature::SamplerAddressMode).into()),
-        }
-    };
-    Ok(state_words(&SamplerState {
-        address_s: to(s.address_s)?,
-        address_t: to(s.address_t)?,
-        address_r: to(s.address_r)?,
-        ..s
-    }))
-}
-
 /// The address modes on the `s`, `t` and `r` coordinates that constexpr sampler words `words`
 /// state, as Metal names them (`address::clamp_to_zero` is `ClampToZero`, a border color's code 0
 /// `ClampToBorderColor`); `None` for words that state no sampler.
@@ -198,9 +171,10 @@ pub fn address_modes(words: [u64; 2]) -> Option<[SamplerAddressMode; 3]> {
     ])
 }
 
-/// The word of constexpr sampler `words` (`metal::sampler::SamplerWord`): the word a runtime
-/// sampler of the same state holds, of its `MTLSamplerDescriptor`.
-pub(crate) fn sampler_word(words: [u64; 2]) -> Result<crate::metal::sampler::SamplerWord, Error> {
+/// The runtime sampler word (`metal::sampler::SamplerWord`) of constexpr sampler words `words`:
+/// the word Metal's runtime descriptor of the same state would carry, which a 4:2:2 texture's
+/// decode reads as it reads a runtime sampler's (`super::chroma`).
+pub(super) fn word(words: [u64; 2]) -> Result<crate::metal::sampler::SamplerWord, Error> {
     Ok(crate::metal::sampler::SamplerWord::of(&descriptor(
         &state_of(words)?,
     )?))
@@ -253,12 +227,6 @@ fn descriptor(s: &SamplerState) -> Result<SamplerDescriptor, Error> {
     })
 }
 
-/// Whether the device's unnormalized sampler reads constexpr sampler state `s` in pixel
-/// coordinates as it is (`metal::sampler::unnormalized_reads` of its descriptor).
-pub(crate) fn unnormalized_reads(s: &SamplerState) -> Result<bool, Error> {
-    Ok(crate::metal::sampler::unnormalized_reads(&descriptor(s)?))
-}
-
 /// The immutable `VkSampler` of constexpr sampler `words` used as `use_` on `profile`. Every
 /// refusal is a feature check of the constexpr state (bicubic filtering, anisotropy, border colors,
 /// mirror-clamp, comparison and any LOD bias where the portability subset withholds
@@ -272,11 +240,7 @@ pub fn constexpr_desc(
 ) -> Result<vk::SamplerDesc, Error> {
     let s = state_of(words)?;
     let mut desc = crate::metal::sampler::vk_sampler(&descriptor(&s)?, use_, profile)?;
-    // A sampler that reads texel coordinates reads level 0 by one filter: a bias selects nothing.
-    let bias = match use_.unnormalized {
-        true => 0.0,
-        false => s.lod_bias.to_f32(),
-    };
+    let bias = s.lod_bias.to_f32();
     if bias.is_nan() {
         return Err(Unsupported::not_representable(Feature::SamplerLodBias).into());
     }
@@ -310,11 +274,10 @@ pub fn constexpr_desc(
 mod tests {
     use super::*;
     use crate::air::abi::Half;
-    use crate::device::DevicePolicy;
     use crate::error::Needs;
 
     fn profile(stem: &str) -> DeviceProfile {
-        crate::pipeline::testing::profile(stem, DevicePolicy::RESIDENT_TABLES).expect("profile")
+        crate::pipeline::testing::profile(stem).expect("profile")
     }
 
     /// The words of the public fixtures' constexpr samplers (bit 63 clear).
@@ -426,12 +389,12 @@ mod tests {
             (d.min_filter, d.mag_filter),
             (vk::Filter::NEAREST, vk::Filter::NEAREST)
         );
-        // Anisotropy maps on every device: its Vulkan sampler is isotropic without the feature.
+        // Anisotropy maps where the device has `samplerAnisotropy`, which the runtime's floor
+        // requires; a device without it makes no anisotropic sampler (`check_sampler`).
         let mut s = state(FIXTURE_WORDS[0]);
         s.max_anisotropy = 8;
         let d = constexpr_desc(state_words(&s), SamplerUse::default(), &p).expect("maps");
-        let aniso_ok = p.fields().images.sampler_anisotropy;
-        assert_eq!(d.max_anisotropy.is_some(), aniso_ok, "{d:?}");
+        assert!(d.max_anisotropy.is_some(), "{d:?}");
         // A bias beyond every device's limit.
         let mut s = state(FIXTURE_WORDS[0]);
         s.lod_bias = Half(0x7bff); // 65504

@@ -1,7 +1,7 @@
 //! What the device-sampled filters share with the emulated ones the device has no form for
-//! (`extended`, `heap_raw`, `bicubic`): the census words of a filter's footprint and
-//! of a runtime sampler's word, the rule of an axis whose two taps read one texel ([`merged`]), and
-//! the samplers that read one texel of one level ([`unfiltered`]).
+//! (`extended`, `bicubic`): the census words of a filter's footprint and of a runtime sampler's
+//! word, the rule of an axis whose two taps read one texel ([`merged`]), and the samplers that read
+//! one texel of one level ([`unfiltered`]).
 //!
 //! Every filtered sample of a format the device samples is the device's own
 //! (`VkProperty::DeviceSampling`, recorded as `PrecisionNote::DeviceSampling`).
@@ -14,9 +14,6 @@
 //! (`PrecisionNote::DeviceSampling`).
 
 use crate::air::abi::{Filter, MipFilter, SamplerState};
-use crate::lower::select::{NoteOn, NoteTest};
-use crate::metal::sampler::SamplerWord;
-use crate::metal::SamplerMipFilter;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
@@ -36,23 +33,6 @@ pub(super) const WORD_TAP_WORDS: u32 = 160;
 
 /// The census words of a linear 2D sample's emulation.
 pub(super) const PLANE_WORDS: u32 = 576;
-
-/// The tests of the word of the sampler bound at runtime sampler slot `n` (`NoteOn::BoundSampler`,
-/// `SamplerWord`) of which one holds exactly where a sample through it filters, [`unfiltered`]'s
-/// rule read from the word: a linear minification or magnification filter, anisotropy or a cubic
-/// filter (any of their bits set), or a linear mip filter (the second test).
-pub(super) fn filtering_word(n: u32) -> [NoteTest; 2] {
-    let on = NoteOn::BoundSampler(n);
-    let filters = SamplerWord::MIN_LINEAR
-        | SamplerWord::MAG_LINEAR
-        | SamplerWord::ANISOTROPIC
-        | SamplerWord::CUBIC;
-    let linear_mip = SamplerMipFilter::Linear.as_raw() << SamplerWord::MIP_FILTER_SHIFT;
-    [
-        NoteTest::differ(on, filters, 0),
-        NoteTest::equal(on, SamplerWord::MIP_FILTER, linear_mip),
-    ]
-}
 
 /// Whether a sample through sampler `s` reads one texel of one level, its value unfiltered:
 /// nearest minification and magnification, no mip filter or the nearest level's, and no

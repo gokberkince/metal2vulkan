@@ -100,7 +100,9 @@ BASIS = OrderedDict(
     [
         (
             "metal-measured",
-            "Metal itself refuses the input, and a run of ours on a named device or release says so",
+            "Metal itself refuses the input, and a run of ours on a named device or release says "
+            "so. Metal's API validation stopping the call counts: documented Metal then defines no "
+            "answer to it, whatever plain Metal does without the validation",
         ),
         (
             "metal-documented",
@@ -838,9 +840,10 @@ def build(rt_enums):
                     basis_faults.append((section, name, complaint))
                     basis = ""
                 doc = prose
-            if section.startswith("rt:"):
+            if section.startswith("rt:") and (sites or indirect):
                 # A device's own limit refuses on devices whose limit the call passes; every other
-                # refusal of the runtime is a public call's check of its arguments.
+                # refusal of the runtime is a public call's check of its arguments. A variant
+                # nothing builds refuses nowhere.
                 if basis == "device":
                     conds = ["at the device's limit"]
                 else:
@@ -1137,14 +1140,19 @@ def main():
     code, code_faults = basis_rs(enums, {name for name, _ in enum_variants(ERROR_RS, "RefusalBasis")})
     print("".join(f"{fault}\n" for fault in code_faults), end="", file=sys.stderr)
     if a.check:
-        # Structural: the variants, what each blocks, where, and its reach. Sites and line
-        # numbers drift with every edit and are not checked.
+        # Structural: the variants, what each blocks, where, and its reach, and the totals, which
+        # count variants alone (a union of two branches' rows keeps every row and one side's
+        # totals). Sites and line numbers drift with every edit and are not checked.
         def rows(t):
             out = []
             for line in t.split("\n"):
                 f = line.split(" | ")
                 if line.startswith("| `") and len(f) == 6:
                     out.append((f[0], f[1], f[2], f[3], f[5]))
+                elif line.startswith("| ") and len(f) > 2 and all(
+                    x.strip(" |").isdigit() for x in f[1:]
+                ):
+                    out.append(tuple(f))
             return out
 
         old = OUT.read_text() if OUT.exists() else ""

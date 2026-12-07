@@ -4,7 +4,7 @@
 //! the search order, a library's own calls binding to its own definitions, a variable shared by
 //! every reference, the refusals of what is missing or not loaded.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::abi::{
@@ -108,6 +108,7 @@ fn variable(m: &mut ModuleBuilder, name: &str, ty: TypeId, init: Option<ConstId>
         constant: init.is_some(),
         init,
         externally_initialized: false,
+        thread_local: false,
         linkage: Linkage::External,
         visibility: Visibility::Default,
         unnamed_addr: Default::default(),
@@ -151,6 +152,7 @@ fn compute(f: &mut FunctionBuilder<'_>, names: &mut Names, x: Value, d: &Def<'_>
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         v = f.bin(BinOp::Add, v, word);
@@ -183,6 +185,7 @@ fn flat_table(m: &mut ModuleBuilder, imports: &[Item]) {
         constant: false,
         init: Some(init),
         externally_initialized: false,
+        thread_local: false,
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         unnamed_addr: Default::default(),
@@ -294,6 +297,7 @@ fn client(kernel: Def<'_>, defs: &[Def<'_>], dead: bool) -> (Module, AirAbi) {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }];
     (module, abi)
 }
@@ -312,7 +316,6 @@ fn request() -> SpecRequest {
     SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
-        open_cl_lines: BTreeSet::new(),
         entry: "k".into(),
         constants: BTreeMap::new(),
     }

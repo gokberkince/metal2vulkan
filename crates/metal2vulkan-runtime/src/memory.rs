@@ -21,7 +21,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The length of each allocation the block-maker thread makes, and of an allocation a take makes
 /// where no free range fits it, unless the take is longer: 16 MiB of either class, the unit.
@@ -64,8 +64,7 @@ const BASE_ALIGN: u64 = 2 << 20;
 /// block-maker thread frees an allocation idle this long, after the consumer's unmap of it, one at
 /// a time and between the allocations it makes, so a free never runs beside its own
 /// `vkAllocateMemory`; a class's reserve ([`State::whole`]) is not freed. A driver may hold a
-/// submission made during a free for the rest of it (on the NVIDIA cards measured in
-/// Thunderbolt enclosures, freeing host-visible memory takes about 1.1 ms per MiB):
+/// submission made during a free for the rest of it:
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
 pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
 
@@ -754,6 +753,9 @@ pub(crate) struct Pool {
     /// the command buffers committed and not yet retired.
     commits: AtomicU64,
     in_flight: AtomicU64,
+    /// The calls in [`await_retired`](Self::await_retired), which the last command buffer in
+    /// flight wakes as it ends.
+    retire_waits: AtomicU64,
     /// The completion thread's rounds of retirements, and whether the block-maker thread waits
     /// for one to free ([`retired`](Self::retired)).
     rounds: AtomicU64,
@@ -1038,6 +1040,7 @@ impl Pool {
             changed: Condvar::new(),
             commits: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
+            retire_waits: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
             awaiting: AtomicBool::new(false),
             mappings,
@@ -1064,9 +1067,40 @@ impl Pool {
         self.in_flight.load(Ordering::SeqCst)
     }
 
-    /// A command buffer committed retired, completed or ended.
+    /// A command buffer committed retired, completed or ended. The last one in flight wakes the
+    /// calls waiting for none to be ([`await_retired`](Self::await_retired)).
     pub(crate) fn ended(&self) {
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let last = self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && self.retire_waits.load(Ordering::SeqCst) > 0 {
+            let _state = self.lock();
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits, up to `deadline`, until no command buffer committed is in flight
+    /// ([`in_flight`](Self::in_flight)): true once none is, false at the deadline. Woken by the
+    /// last one's end ([`ended`](Self::ended)), which takes the pool's lock to wake it only while
+    /// such a wait runs, so a command buffer's retirement pays nothing for it otherwise.
+    pub(crate) fn await_retired(&self, deadline: Option<Instant>) -> bool {
+        let mut state = self.lock();
+        // Counted under the lock before the count is read: an end that read no wait counted
+        // left the count at zero before this read.
+        self.retire_waits.fetch_add(1, Ordering::SeqCst);
+        let retired = loop {
+            if self.in_flight() == 0 {
+                break true;
+            }
+            state = match deadline {
+                None => self.wait(state),
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => self.wait_for(state, left),
+                    _ => break false,
+                },
+            };
+        };
+        self.retire_waits.fetch_sub(1, Ordering::SeqCst);
+        drop(state);
+        retired
     }
 
     /// What memory given back now waits for: every command buffer committed so far, nothing where
@@ -1510,24 +1544,28 @@ impl Pool {
     }
 
     /// Takes back an imported or exported block, for the block-maker thread to free, and then to
-    /// run an import's release.
+    /// run an import's release. It counts as a release waiting until it is freed.
     pub(crate) fn give_back_own(&self, memory: Memory, release: Option<Release>) {
         // Noted under the lock, as a release's ([`release`](Self::release)).
         let mut state = self.lock();
         let wait = self.noted();
+        // Counted under the lock, before the block-maker thread can take it.
+        self.counters.rise(Gauge::ReleasesWaiting);
         state.owned.push_back(((memory, release), wait));
         drop(state);
         self.changed.notify_all();
     }
 
     /// Takes back memory of its own that another thread's object held, for the block-maker
-    /// thread to free ([`Loose`]).
+    /// thread to free ([`Loose`]). It counts as a release waiting until it is freed.
     ///
     /// # Safety
     ///
     /// Nothing uses the memory or the buffer, and nothing will: no GPU work that used them is
     /// pending, and what was bound to the memory but the buffer is destroyed.
     pub(crate) unsafe fn give_back_loose(&self, loose: Loose) {
+        // Counted before the block-maker thread can take it, so the gauge never falls first.
+        self.counters.rise(Gauge::ReleasesWaiting);
         self.lock().loose.push_back(loose);
         self.changed.notify_all();
     }
@@ -1873,6 +1911,7 @@ pub(crate) fn run(core: Arc<Core>) {
         if let Some((memory, release)) = own {
             drop(state);
             free_own(&core, &memory, release);
+            core.counters.fall(Gauge::ReleasesWaiting);
             state = pool.lock();
             continue;
         }
@@ -1880,6 +1919,7 @@ pub(crate) fn run(core: Arc<Core>) {
             drop(state);
             // SAFETY: as given back.
             unsafe { free_loose(&core, loose) };
+            core.counters.fall(Gauge::ReleasesWaiting);
             state = pool.lock();
             continue;
         }
@@ -2082,6 +2122,19 @@ pub(crate) unsafe fn allocate_spilling(
         result.as_ref().is_err_and(Error::is_out_of_device_memory)
     };
     let first = info.memory_type_index;
+    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+    // SAFETY: the caller's.
+    let mut result = unsafe {
+        allocate(
+            &core.device,
+            &core.counters,
+            core.max_allocations,
+            info,
+            site,
+        )
+    };
+    // The device tests' full device fails the first type before the driver is called.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     let mut result = match core.fails_private(class) {
         true => Err(Error::out_of_device_memory()),
         // SAFETY: the caller's.
@@ -2861,7 +2914,7 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
         Some(Own::Sparse { bind, space }) => {
             let sparse = core.imports.sparse.as_ref();
             if let Some(sparse) = sparse {
-                sparse.wait(&core.device, bind);
+                sparse.wait(core, bind);
             }
             // SAFETY: as below, and the bind completed.
             unsafe { core.device.destroy_buffer(memory.buffer, None) };
@@ -3035,10 +3088,12 @@ pub(crate) fn free_all(core: &mut Core) {
     };
     for (memory, release) in owned {
         free_own(core, &memory, release);
+        core.counters.fall(Gauge::ReleasesWaiting);
     }
     for loose in loose {
         // SAFETY: as given back.
         unsafe { free_loose(core, loose) };
+        core.counters.fall(Gauge::ReleasesWaiting);
     }
     {
         let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);

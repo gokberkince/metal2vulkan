@@ -29,7 +29,9 @@ use crate::buffer::Buffer;
 use crate::counters::Gauge;
 use crate::counters::{Metric, Part};
 use crate::device::{lock, Core, Device};
-use crate::error::{Error, Gap, Limit, Refusal};
+#[cfg(windows)]
+use crate::error::Gap;
+use crate::error::{Error, Limit, Refusal};
 use crate::export::{Export, ExportHandle};
 use crate::handed::{Aliases, Handed};
 use crate::hazard::HeapId;
@@ -236,6 +238,13 @@ pub enum SurfaceCopy {
     },
     /// No memory type holds every plane's image.
     MemoryType,
+    /// The plane's format in the handle's tiling lacks a usage the plane's texture asks that the
+    /// optimal tiling holds (`ShaderWrite`'s storage, for one), or the image is not exportable
+    /// and importable as the handle with it (`vkGetPhysicalDeviceImageFormatProperties2`).
+    Usage {
+        /// The plane's index.
+        plane: usize,
+    },
 }
 
 /// No Metal counterpart: what [`Device::new_exported_surface`] gives the consumer to pass to the
@@ -327,6 +336,12 @@ pub(crate) struct PlanePlan {
     /// attachment feedback loop: its image takes the feedback usage where the handle's query
     /// offers it with the rest ([`Query::plane`]), else a draw reads it through its shadow.
     pub(crate) looped: bool,
+    /// A pass renders the plane on a device without the attachment feedback loop: its image takes
+    /// the input attachment usage where the handle's query offers it with the rest and its
+    /// tiling's features hold the colour attachment ([`Query::plane`]), so a render pass object's
+    /// subpass of the own inputs form takes it as its own input attachment (`crate::render_pass`);
+    /// else a pass that attaches it takes the no inputs form.
+    pub(crate) inputs: bool,
     pub(crate) view_formats: Vec<vk::Format>,
     pub(crate) texel: u64,
 }
@@ -440,6 +455,14 @@ impl Query<'_> {
     /// opaque handle, the `DRM_FORMAT_MOD_LINEAR` modifier's for a dma-buf, none where the device
     /// lists no such modifier for the format), and in the optimal tiling.
     fn features(&self, format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
+        let (tilings, optimal) = self.tilings(format);
+        (tilings.of(InPlaceTiling::of(self.handle)), optimal)
+    }
+
+    /// The format features of `format` in the two tilings of a plane's image in place
+    /// ([`TilingFeatures`]; the modifier's are asked for a dma-buf alone, none for an opaque
+    /// handle), and in the optimal tiling.
+    fn tilings(&self, format: vk::Format) -> (TilingFeatures, vk::FormatFeatureFlags2) {
         let mut three = vk::FormatProperties3::default();
         let mut properties = vk::FormatProperties2::default().push_next(&mut three);
         // SAFETY: `physical` is `instance`'s, which is Vulkan 1.3.
@@ -452,7 +475,8 @@ impl Query<'_> {
         };
         let (linear, optimal) = (three.linear_tiling_features, three.optimal_tiling_features);
         if self.handle != ExportHandle::DmaBuf {
-            return (linear, optimal);
+            let modifier = vk::FormatFeatureFlags2::empty();
+            return (TilingFeatures { linear, modifier }, optimal);
         }
         let mut list = vk::DrmFormatModifierPropertiesList2EXT::default();
         let mut properties = vk::FormatProperties2::default().push_next(&mut list);
@@ -481,22 +505,16 @@ impl Query<'_> {
             )
         };
         let written = list.drm_format_modifier_count as usize;
-        let own = (entries.iter().take(written))
+        let modifier = (entries.iter().take(written))
             .find(|entry| entry.drm_format_modifier == MOD_LINEAR)
             .map_or(vk::FormatFeatureFlags2::empty(), |entry| {
                 entry.drm_format_modifier_tiling_features
             });
-        (own, optimal)
+        (TilingFeatures { linear, modifier }, optimal)
     }
 
-    /// The plane's image in place; `Err` with the copy form's reason, or the gap of a usage the
-    /// plan asks that the tiling lacks.
-    fn plane(
-        &self,
-        at: usize,
-        plan: &PlanePlan,
-        pixel_format: crate::PixelFormat,
-    ) -> Result<Result<PlaneImage, SurfaceCopy>, Error> {
+    /// The plane's image in place; `Err` with the copy form's reason.
+    fn plane(&self, at: usize, plan: &PlanePlan) -> Result<PlaneImage, SurfaceCopy> {
         let wanted = IN_PLACE_USAGE | vk::ImageUsageFlags::STORAGE | plan.usage;
         let (own, optimal) = self.features(plan.format);
         let held = held_usage(wanted, own, optimal, self.tiling(), self.linear_attachments);
@@ -504,62 +522,106 @@ impl Query<'_> {
             .filter(|&bit| self.external(plan.format, bit, &[]).is_some())
             .fold(vk::ImageUsageFlags::empty(), |all, bit| all | bit);
         if !offered.contains(IN_PLACE_USAGE) {
-            return Ok(Err(SurfaceCopy::Tiling { plane: at }));
+            return Err(SurfaceCopy::Tiling { plane: at });
         }
-        let missing = plan.usage & !offered;
-        if !missing.is_empty() {
-            return Err(Error::Unsupported(Gap::SurfaceUsage {
-                pixel_format,
-                missing: missing.as_raw(),
-            }));
-        }
-        let samples = |format: vk::Format| {
-            let mut props = vk::FormatProperties2::default();
-            // SAFETY: `physical` is `instance`'s.
-            unsafe {
-                (self.instance).get_physical_device_format_properties2(
-                    self.physical,
-                    format,
-                    &mut props,
-                )
-            };
-            (props.format_properties.linear_tiling_features)
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-        };
-        let mut list: Vec<vk::Format> = (plan.view_formats.iter().copied())
-            .filter(|&format| samples(format))
-            .collect();
-        if list.len() < 2 {
-            list.clear();
-        }
+        usage_verdict(at, plan.usage, offered)?;
+        let tiling = InPlaceTiling::of(self.handle);
+        let mut list = view_list(&plan.view_formats, tiling, |format| self.tilings(format).0);
         let features = match self.external(plan.format, offered, &list) {
             Some(features) => features,
             None => {
                 list.clear();
                 match self.external(plan.format, offered, &list) {
                     Some(features) => features,
-                    None => return Ok(Err(SurfaceCopy::Tiling { plane: at })),
+                    None => return Err(SurfaceCopy::Tiling { plane: at }),
                 }
             }
         };
-        if let Err(reason) = tiling_verdict(at, offered, features) {
-            return Ok(Err(reason));
-        }
+        tiling_verdict(at, offered, features)?;
         let alone = linear_alone(offered, own);
         let looped = offered | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         let keeps = |features| tiling_verdict(at, looped, features).is_ok();
         if plan.looped && self.external(plan.format, looped, &list).is_some_and(keeps) {
-            return Ok(Ok(PlaneImage {
+            return Ok(PlaneImage {
                 usage: looped,
                 list,
                 linear: alone,
-            }));
+            });
         }
-        Ok(Ok(PlaneImage {
+        let inputs = offered | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        let rendered = offered.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !alone;
+        let keeps = |features| tiling_verdict(at, inputs, features).is_ok();
+        if plan.inputs && rendered && self.external(plan.format, inputs, &list).is_some_and(keeps) {
+            return Ok(PlaneImage {
+                usage: inputs,
+                list,
+                linear: alone,
+            });
+        }
+        Ok(PlaneImage {
             usage: offered,
             list,
             linear: alone,
-        }))
+        })
+    }
+}
+
+/// A format's features in the two tilings a plane's image in place takes ([`InPlaceTiling`]): its
+/// `LINEAR` tiling's (`VkFormatProperties3::linearTilingFeatures`), and its
+/// `DRM_FORMAT_MOD_LINEAR` modifier's (`drmFormatModifierTilingFeatures`; none where the device
+/// lists no such modifier for the format).
+#[derive(Clone, Copy)]
+pub(crate) struct TilingFeatures {
+    pub(crate) linear: vk::FormatFeatureFlags2,
+    pub(crate) modifier: vk::FormatFeatureFlags2,
+}
+
+impl TilingFeatures {
+    /// The features of an image of `tiling`.
+    pub(crate) fn of(self, tiling: InPlaceTiling) -> vk::FormatFeatureFlags2 {
+        match tiling {
+            InPlaceTiling::Linear => self.linear,
+            InPlaceTiling::DrmLinear => self.modifier,
+        }
+    }
+}
+
+/// The view-format list of a plane's image in place in `tiling`: each of the plan's `formats`
+/// whose features in that tiling (`features`) sample, as a view's format features are its
+/// format's in its image's own tiling (Vulkan 12.6.1: a `LINEAR` image's, the format's
+/// `linearTilingFeatures`; a modifier image's, the format's `drmFormatModifierTilingFeatures` of
+/// the image's modifier); none where fewer than two remain, as a list of one format is the
+/// image's own.
+pub(crate) fn view_list(
+    formats: &[vk::Format],
+    tiling: InPlaceTiling,
+    features: impl Fn(vk::Format) -> TilingFeatures,
+) -> Vec<vk::Format> {
+    let list: Vec<vk::Format> = (formats.iter().copied())
+        .filter(|&format| {
+            features(format)
+                .of(tiling)
+                .contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+        })
+        .collect();
+    match list.len() {
+        0 | 1 => Vec::new(),
+        _ => list,
+    }
+}
+
+/// Plane `at`'s verdict on its usage: in place where the usage its image in place holds and
+/// exports (`offered`) has each bit its texture asks (`asked`), else the copy form, whose texture
+/// over the block's buffer is an optimal image of that usage ([`SurfaceCopy::Usage`]).
+pub(crate) fn usage_verdict(
+    at: usize,
+    asked: vk::ImageUsageFlags,
+    offered: vk::ImageUsageFlags,
+) -> Result<(), SurfaceCopy> {
+    if offered.contains(asked) {
+        Ok(())
+    } else {
+        Err(SurfaceCopy::Usage { plane: at })
     }
 }
 
@@ -851,14 +913,14 @@ impl Device {
     ///
     /// **Views.** A plane's image in place lists, for views of another format, the formats of the
     /// texture's own list that its tiling samples, and none where the device refuses that list:
-    /// a view of another format the image does not list is [`Gap::TextureView`] of
+    /// a view of another format the image does not list is
+    /// [`Gap::TextureView`](crate::Gap::TextureView) of
     /// [`TextureViewKind::SurfacePixelFormat`](crate::TextureViewKind::SurfacePixelFormat).
     ///
     /// Err: [`Refusal::SurfacePlanes`] for no plane, more than four, or a multiple of 0;
     /// [`Limit::NoExport`] and [`Limit::ExportType`] as for [`Device::new_exported_block`];
-    /// what [`Buffer::new_texture`] refuses of a plane's descriptor and layout; [`Gap::SurfaceUsage`]
-    /// for a usage a plane asks that its image in place lacks; [`Limit::BlockLen`] past the
-    /// device's longest allocation; [`Limit::MemoryAllocations`]; [`Error::Vulkan`];
+    /// what [`Buffer::new_texture`] refuses of a plane's descriptor and layout; [`Limit::BlockLen`]
+    /// past the device's longest allocation; [`Limit::MemoryAllocations`]; [`Error::Vulkan`];
     /// [`Error::Quiesced`].
     pub fn new_exported_surface(
         &self,
@@ -912,12 +974,16 @@ impl Device {
         // may: a draw then reads such a plane as an attachment of its own pass through its shadow.
         let laid = matches!(
             in_place_made,
-            Ok(_) | Err(SurfaceCopy::Tiling { .. } | SurfaceCopy::NoModifier)
+            Ok(_)
+                | Err(SurfaceCopy::Tiling { .. }
+                    | SurfaceCopy::Usage { .. }
+                    | SurfaceCopy::NoModifier)
         );
-        if !laid && plans.iter().any(|plan| plan.looped) {
+        if !laid && plans.iter().any(|plan| plan.looped || plan.inputs) {
             let plain: Vec<PlanePlan> = (plans.iter())
                 .map(|plan| PlanePlan {
                     looped: false,
+                    inputs: false,
                     ..plan.clone()
                 })
                 .collect();
@@ -1052,13 +1118,9 @@ impl Device {
                 usage,
                 list,
                 linear,
-            } = match query.plane(at, plan, plane.descriptor.pixel_format) {
-                Ok(Ok(found)) => found,
-                Ok(Err(reason)) => return copy(made, reason),
-                Err(error) => {
-                    destroy(device, made);
-                    return Err(error);
-                }
+            } = match query.plane(at, plan) {
+                Ok(found) => found,
+                Err(reason) => return copy(made, reason),
             };
             alone.push(linear);
             step!("queries");
@@ -1206,7 +1268,7 @@ impl Device {
                 usage,
                 list,
                 linear,
-            } = match query.plane(at, plan, plane.descriptor.pixel_format)? {
+            } = match query.plane(at, plan) {
                 Ok(found) => found,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -1625,8 +1687,12 @@ impl Surface {
     /// image moves out of the undefined layout into the general one, a move that may discard
     /// what the memory holds, and is released to the other API's queue family; in the copy form,
     /// the block's buffer is released ([`Block::wait_until_ready`]). So the other API's first
-    /// access of the memory comes after that submission. The call returns once it has completed,
-    /// and has it go at once where it is not yet made. The runtime's own commands need no such
+    /// access of the memory comes after the making. The call has that submission go at once where
+    /// it is not yet made, and returns once the making has completed: once that submission has,
+    /// where it went before the call; else once the batch at its head that carries the making and
+    /// the uploads has, ahead of the command buffers of a group that goes in it, which the call
+    /// does not wait for (where an upload in that batch uses memory another API shares, the batch
+    /// is a part of its own, which acquires that memory). The runtime's own commands need no such
     /// wait: the making goes ahead of every command buffer committed after the make. For a
     /// Direct3D 11 import (`Device::import_d3d11_surface`, on Windows), which Direct3D 11 made,
     /// the call returns at once. Each call that waits counts in

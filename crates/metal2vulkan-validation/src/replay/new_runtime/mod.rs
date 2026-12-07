@@ -86,7 +86,7 @@ pub(super) mod unwritten;
 mod videos;
 
 pub(super) use exported::{LANDINGS, MAKINGS, PARTS, UNJUDGED};
-pub use judged::judged_records;
+pub use judged::{gauge_records, judged_records, HELD};
 
 use super::args::{arg, data, metal, option_sets, refuse, uint, variant, Fields};
 use super::covers::SlotStage;
@@ -100,6 +100,7 @@ use super::value::{Name, Value};
 use crate::gpu::wait::new_runtime::{wait_until_retired, Retired};
 use crate::gpu::wait::SubmissionBackend;
 use crate::gpu::DeviceType;
+use metal2vulkan::metal::format::{plane_formats, YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::resource_word::TextureWord;
 use metal2vulkan::metal::sampler::SamplerWord;
 use metal2vulkan::pipeline::{LinkedFunction, LinkedFunctions};
@@ -129,13 +130,34 @@ struct Skips {
     render_states: BTreeMap<String, (u64, u64, String)>,
     /// Compute pipeline states the same way, by the gap.
     compute_states: BTreeMap<String, (u64, u64, String)>,
+    /// Texture makes the runtime answers with a typed gap where the recording's run made the
+    /// texture (`NewRuntime::made_texture`), each a skipped object, by the gap as Rust prints it
+    /// for debugging: how many, and the frame and call of the first.
+    textures: BTreeMap<String, (u64, u64, u64)>,
+    /// Those the recording's run refused too (their result 0, the program given nil), the same
+    /// way: nothing names them, so nothing is skipped.
+    textures_refused: BTreeMap<String, (u64, u64, u64)>,
+    /// Textures the runtime makes where the recording's run refused them, each dropped at once,
+    /// by the pixel format as Rust prints it for debugging: how many, and the frame and call of
+    /// the first.
+    textures_dropped: BTreeMap<String, (u64, u64, u64)>,
+    /// The textures made of the makes `textures` counts the gaps of.
+    textures_made: u64,
+    /// Other objects the runtime makes where the recording's run refused them (their result 0,
+    /// the program given nil, and no later call names them), each dropped at once, by the
+    /// selector that made it: how many, and the frame and call of the first.
+    made_dropped: BTreeMap<String, (u64, u64, u64)>,
+    /// Makes of objects the play does not make yet where the recording's run refused them (their
+    /// result 0, the program given nil, and no later call names them), each nothing, by the
+    /// selector: how many, and the frame and call of the first.
+    unmade_refused: BTreeMap<String, (u64, u64, u64)>,
     /// Dispatches that bind a skipped object, a skipped compute pipeline state among them.
     dispatches: u64,
     /// Draws whose pipeline state, or a buffer or texture bound to either stage, is a skipped
     /// object.
     draws: u64,
-    /// Render commands the runtime answers with a typed gap (a draw it does not build, a
-    /// visibility result mode in an `Accumulate` pass), by the gap, and visibility result modes
+    /// Render commands the runtime answers with a typed gap (a draw it does not build), by the
+    /// gap, and visibility result modes
     /// it refuses as Metal's validation does, by `Refused(KIND)`: how many, and the frame and
     /// call of the first.
     render_commands: BTreeMap<String, (u64, u64, u64)>,
@@ -188,6 +210,53 @@ impl Skips {
     /// The compute pipeline states skipped, of every gap.
     fn compute_state_count(&self) -> u64 {
         self.compute_states.values().map(|&(count, ..)| count).sum()
+    }
+
+    /// The textures of `kinds` (`textures`, `textures_refused` or `textures_dropped`), of every
+    /// kind.
+    fn count(kinds: &BTreeMap<String, (u64, u64, u64)>) -> u64 {
+        kinds.values().map(|&(count, ..)| count).sum()
+    }
+
+    /// Notes one more of `kind` in `kinds`, at frame and call `at`.
+    fn note(
+        kinds: &mut BTreeMap<String, (u64, u64, u64)>,
+        kind: String,
+        (frame, call): (u64, u64),
+    ) {
+        kinds.entry(kind).or_insert((0, frame, call)).0 += 1;
+    }
+
+    /// A `skipped textures KIND N, the first at frame F, call C` line for each gap, the textures
+    /// the recording's run refused too and those made where it refused them the same way, and
+    /// the line that adds them up: `textures made M, skipped S, refused as the recording's run
+    /// refused R, made where it refused them and dropped D`.
+    fn texture_lines(&self) -> impl Iterator<Item = String> + '_ {
+        let kinds = [
+            ("skipped textures", &self.textures),
+            (
+                "textures refused as the recording's run refused them",
+                &self.textures_refused,
+            ),
+            (
+                "textures made where the recording's run refused them, dropped",
+                &self.textures_dropped,
+            ),
+        ];
+        let each = kinds.into_iter().flat_map(|(what, kinds)| {
+            kinds.iter().map(move |(kind, (count, frame, at))| {
+                format!("{what} {kind} {count}, the first at frame {frame}, call {at}")
+            })
+        });
+        let sum = format!(
+            "textures made {}, skipped {}, refused as the recording's run refused {}, made where \
+             it refused them and dropped {}",
+            self.textures_made,
+            Self::count(&self.textures),
+            Self::count(&self.textures_refused),
+            Self::count(&self.textures_dropped),
+        );
+        each.chain([sum])
     }
 
     /// Whether a pipeline state the runtime answered `error` for is skipped: counted in `states`
@@ -270,6 +339,12 @@ impl Skips {
             objects,
             render_states: _,
             compute_states: _,
+            textures: _,
+            textures_refused: _,
+            textures_dropped: _,
+            textures_made: _,
+            made_dropped: _,
+            unmade_refused: _,
             dispatches,
             draws,
             render_commands: _,
@@ -296,6 +371,7 @@ impl Skips {
         counted.into_iter().sum::<u64>()
             + self.render_state_count()
             + self.compute_state_count()
+            + Self::count(&self.textures)
             + self.render_command_count()
     }
 }
@@ -633,6 +709,10 @@ pub struct NewRuntime {
     /// The host's display library (`with_display_library`), which a library from source of no
     /// arguments is made of.
     display: Option<Vec<u8>>,
+    /// The texture the play holds live from its start to its end (`with_live_texture`), outside
+    /// the stream's objects, and the buffer holding its planes' bytes where it is held as its
+    /// planes.
+    live: Option<(rt::Texture, Option<rt::Buffer>)>,
     /// The Managed buffers made.
     managed_buffers: u64,
     /// The no-copy Managed buffers of a two-copy stream whose first use has not been committed,
@@ -932,9 +1012,20 @@ fn texture_class(pf: rt::PixelFormat, usage: rt::TextureUsage) -> Option<rt::Ind
         .then_some(rt::IndexClass::Texture)
 }
 
+/// The bytes between rows of each plane of a live texture held as its planes
+/// (`NewRuntime::with_live_texture`): room for a 64-texel row of any plane format, a chroma plane
+/// of 16-bit codes at full width the widest.
+const LIVE_PLANE_ROW: u64 = 256;
+
 /// How long the device has, once the backend ends or drops, to finish its GPU work and stop its
 /// threads.
 const QUIESCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often [`NewRuntime`]'s settled read of the gauges reads them again (`Backend::settled_live`).
+const SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long a settled read of the gauges waits for them to hold still at most.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the play's device left once [`NewRuntime::end`] tore it down: the runtime's gauges, read
 /// after the device dropped, and whether it quiesced in time.
@@ -993,6 +1084,9 @@ fn named(gauges: rt::Gauges) -> Vec<(&'static str, u64)> {
         ("kernels", gauges.kernels),
         ("kernel_entries", gauges.kernel_entries),
         ("kernel_variants", gauges.kernel_variants),
+        ("word_pipelines", gauges.word_pipelines),
+        ("word_texture_buffers", gauges.word_texture_buffers),
+        ("chroma_textures", gauges.chroma_textures),
         ("render_contents", gauges.render_contents),
         ("attachment_views", gauges.attachment_views),
         ("command_buffers", gauges.command_buffers),
@@ -1028,6 +1122,9 @@ fn named(gauges: rt::Gauges) -> Vec<(&'static str, u64)> {
         ("textures_copied_over", gauges.textures_copied_over),
         ("timestamp_pools", gauges.timestamp_pools),
         ("occlusion_pools", gauges.occlusion_pools),
+        ("render_passes", gauges.render_passes),
+        ("framebuffers", gauges.framebuffers),
+        ("input_set_pools", gauges.input_set_pools),
     ]
 }
 
@@ -1044,6 +1141,28 @@ impl Drop for NewRuntime {
 }
 
 impl NewRuntime {
+    /// The play's own objects of each kind of [`HELD`], in its order: the stream's live objects of
+    /// the kind the backend made, and the backend's own of it that stand for them (the CPU copies
+    /// of Managed buffers played with two and the released ones a commit still copies, the asides,
+    /// the guest RAM copies' scratches, and the buffer of each video and exported surface in the
+    /// copy form; the planes' shapes, and the video and exported surfaces' planes).
+    fn play_holds(&self) -> [u64; 4] {
+        let [mut buffers, mut textures, mut samplers, mut events] = [0u64; 4];
+        for (&id, object) in &self.objects {
+            match object {
+                Object::Buffer(..) => buffers += 1,
+                Object::Texture(_) if !self.exported.is_plane(id) => textures += 1,
+                Object::Sampler(_) => samplers += 1,
+                Object::Event(_) | Object::SharedEvent(_) => events += 1,
+                _ => {}
+            }
+        }
+        buffers += self.seconds.held() + self.asides.held() + self.guest_ram.held();
+        buffers += self.videos.held_buffers() + self.exported.held_buffers();
+        textures += self.surfaces.shapes() + self.videos.held() + self.exported.held();
+        [buffers, textures, samplers, events]
+    }
+
     /// The backend on `device`, of `device_type`: every texture and sampler index granted to it,
     /// and each wait for a command buffer bounded under the hang protocol (`gpu::wait`).
     pub fn new(device: rt::Device, device_type: DeviceType) -> Result<Self, rt::Error> {
@@ -1084,6 +1203,7 @@ impl NewRuntime {
             owners: HashMap::new(),
             managed: None,
             display: None,
+            live: None,
             managed_buffers: 0,
             fresh: HashMap::new(),
             from_first_use: HashSet::new(),
@@ -1193,6 +1313,37 @@ impl NewRuntime {
     pub fn with_display_library(mut self, metallib: Vec<u8>) -> Self {
         self.display = Some(metallib);
         self
+    }
+
+    /// The backend holding one texture of `format` live through the play, which no recorded call
+    /// reaches: a 2 by 2 2D texture of shader-read usage with no index of its own
+    /// (`rt::Device::new_texture_for_views`), or, for a format the runtime holds as its planes
+    /// (`metal2vulkan::metal::format::plane_formats`), the texture Metal makes over a surface's
+    /// planes (`rt::Buffer::new_ycbcr_texture`): 64 by 16 over a Shared buffer, each plane's rows
+    /// `LIVE_PLANE_ROW` bytes apart, at the texture class's last index, since a texture held as
+    /// its planes has its chroma plane at its index's element of the second-plane array. A
+    /// measurement's arm: the runtime chooses contents by what lives on the device (a 4:2:2
+    /// texture's handles content, `rt::Metrics::chroma_contents`; a two-plane texture's,
+    /// `rt::Metrics::two_plane_contents`), so a play holding one runs every state that reaches a
+    /// float image through a handle on that content.
+    pub fn with_live_texture(mut self, format: rt::PixelFormat) -> Result<Self, rt::Error> {
+        let mut d = rt::TextureDescriptor::new(rt::TextureType::Type2D, format, 2, 2);
+        d.usage = rt::TextureUsage::SHADER_READ;
+        if plane_formats(format).is_none() {
+            self.live = Some((self.device.new_texture_for_views(&d)?, None));
+            return Ok(self);
+        }
+        (d.width, d.height) = (64, 16);
+        let length = 2 * LIVE_PLANE_ROW * u64::from(d.height);
+        let block = (self.device).take_block(rt::MemoryClass::Shared, length)?;
+        let surface = (self.device).new_buffer(block.id, 0, length, None)?;
+        let index = rt::IndexClass::Texture.range().end - 1;
+        let chroma = LIVE_PLANE_ROW * u64::from(d.height);
+        let planes = [(0, LIVE_PLANE_ROW), (chroma, LIVE_PLANE_ROW)];
+        let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+        let texture = surface.new_ycbcr_texture(&d, Some(index), planes, conversion)?;
+        self.live = Some((texture, Some(surface)));
+        Ok(self)
     }
 
     /// Ends the play's device before the process exits, as the runtime's contract asks of a
@@ -1714,27 +1865,91 @@ impl NewRuntime {
         self.device.counters().gauges().textures_copied_over
     }
 
-    /// A texture of `descriptor`, at an index where shaders reach it: the next of its class's
-    /// sequence, or for a texture `outside` the program's IDs one outside it.
+    /// A texture of `descriptor`, in `heap` where given, at an index where shaders reach it
+    /// (`placed`); Err(gap) where the runtime answers a typed gap.
     fn new_texture(
         &mut self,
         call: &Call,
         descriptor: &rt::TextureDescriptor,
         heap: Option<(rt::HeapRange, u64)>,
         outside: bool,
-    ) -> Result<rt::Texture, PlayError> {
+    ) -> Result<Result<rt::Texture, rt::Gap>, PlayError> {
         let device = self.device.clone();
         let make = |index: Option<u32>| match heap {
             Some((range, offset)) => device.new_heap_texture(descriptor, index, range, offset),
             None => device.new_texture(descriptor, index),
         };
-        match (
-            texture_class(descriptor.pixel_format, descriptor.usage),
-            outside,
-        ) {
-            (Some(class), false) => self.place(call, class, None, |index| make(Some(index))),
-            (Some(class), true) => self.place_outside(call, class, |index| make(Some(index))),
-            (None, _) => make(None).map_err(failed(call)),
+        let class = texture_class(descriptor.pixel_format, descriptor.usage);
+        self.placed(call, class, outside, make)
+    }
+
+    /// The texture `make` makes at an index of `class`, where shaders reach it: the next of its
+    /// class's sequence, or one outside the program's IDs for a texture `outside` them or one the
+    /// recording's run refused (its result 0: no ID names it); at none without a class.
+    /// Err(gap) where the runtime answers a typed gap, which takes no index; any other error of
+    /// the runtime's is the play's.
+    fn placed(
+        &mut self,
+        call: &Call,
+        class: Option<rt::IndexClass>,
+        outside: bool,
+        make: impl Fn(Option<u32>) -> Result<rt::Texture, rt::Error>,
+    ) -> Result<Result<rt::Texture, rt::Gap>, PlayError> {
+        let gap = std::cell::Cell::new(None);
+        let noted = |index| {
+            let made = make(index);
+            gap.set(match &made {
+                Err(rt::Error::Unsupported(answered)) => Some(*answered),
+                _ => None,
+            });
+            made
+        };
+        let made = match (class, outside || call.result == 0) {
+            (Some(class), false) => self.place(call, class, None, |index| noted(Some(index))),
+            (Some(class), true) => self.place_outside(call, class, |index| noted(Some(index))),
+            (None, _) => noted(None).map_err(failed(call)),
+        };
+        match (made, gap.get()) {
+            (Ok(texture), _) => Ok(Ok(texture)),
+            (Err(_), Some(answered)) => Ok(Err(answered)),
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    /// What a texture make the runtime answered `made` for makes: the texture, counted
+    /// (`Skips::textures_made`), or where the runtime answers a typed gap a skipped object,
+    /// counted by the gap (`Skips::textures`), so that the play goes on and the work that names
+    /// it is skipped. Where the recording's run refused the make (its result 0: the program got
+    /// nil, and no later call names it), nothing: a typed gap is counted as refused there too
+    /// (`Skips::textures_refused`), and a texture the runtime makes is dropped at once, its index
+    /// free again, and counted by its pixel format (`Skips::textures_dropped`).
+    fn made_texture(
+        &mut self,
+        call: &Call,
+        descriptor: &rt::TextureDescriptor,
+        made: Result<rt::Texture, rt::Gap>,
+    ) -> Result<Option<(Object, Made)>, PlayError> {
+        let (skips, at) = (&mut self.skips, self.at);
+        match (made, call.result) {
+            (Ok(texture), 0) => {
+                drop(texture);
+                self.indices.forget(0);
+                let format = format!("{:?}", descriptor.pixel_format);
+                Skips::note(&mut skips.textures_dropped, format, at);
+                Ok(None)
+            }
+            (Ok(texture), _) => {
+                skips.textures_made += 1;
+                unaddressed(Object::Texture(texture))
+            }
+            (Err(gap), 0) => {
+                Skips::note(&mut skips.textures_refused, format!("{gap:?}"), at);
+                Ok(None)
+            }
+            (Err(gap), _) => {
+                Skips::note(&mut skips.textures, format!("{gap:?}"), at);
+                unaddressed(Object::Skipped)
+            }
         }
     }
 
@@ -2193,8 +2408,20 @@ impl NewRuntime {
                     true => self.described(call, 0)?,
                     false => self.descriptor_or_map(call, 0)?,
                 };
-                let texture = self.new_texture(call, &descriptor, None, outside)?;
-                unaddressed(Object::Texture(texture))
+                // A texture buffer the device makes, which takes bytes of its own: the runtime
+                // makes one only over a buffer its consumer places (`Buffer::new_texture`), which
+                // the play does not yet; a skipped texture, counted by that cause, or nothing
+                // where the recording's run refused it.
+                if descriptor.texture_type == rt::TextureType::TextureBuffer {
+                    if call.result == 0 {
+                        return Ok(None);
+                    }
+                    let kind = "TextureBuffer of the device's own bytes".to_owned();
+                    Skips::note(&mut self.skips.textures, kind, self.at);
+                    return unaddressed(Object::Skipped);
+                }
+                let made = self.new_texture(call, &descriptor, None, outside)?;
+                self.made_texture(call, &descriptor, made)
             }
             "MTLTextureDescriptor.texture2DDescriptorWithPixelFormat:width:height:mipmapped:"
             | "m2v.textureDescriptor" => {
@@ -2236,6 +2463,15 @@ impl NewRuntime {
                 let event = self.device.new_shared_event().map_err(failed(call))?;
                 unaddressed(Object::SharedEvent(event))
             }
+            // An indirect command buffer, which the play does not make yet: nothing where the
+            // recording's run refused it (its result 0: the program got nil), counted.
+            "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:"
+                if call.result == 0 =>
+            {
+                let selector = call.selector.to_string();
+                Skips::note(&mut self.skips.unmade_refused, selector, self.at);
+                Ok(None)
+            }
             _ => Err(refuse(call, "not played on a device")),
         }
     }
@@ -2270,20 +2506,24 @@ impl NewRuntime {
     }
 
     /// An ordinary texture of `descriptor` in place of one the runtime answers with `gap`,
-    /// counted (`Substitutes`).
+    /// counted (`Substitutes`); a skipped object where the runtime answers that make with a typed
+    /// gap too (`made_texture`).
     fn substitute(
         &mut self,
         call: &Call,
         descriptor: &rt::TextureDescriptor,
         gap: rt::Gap,
     ) -> Result<Option<(Object, Made)>, PlayError> {
-        let texture = self.new_texture(call, descriptor, None, false)?;
-        self.substitutes.made(gap, call.result);
-        unaddressed(Object::Texture(texture))
+        let made = self.new_texture(call, descriptor, None, false)?;
+        if made.is_ok() {
+            self.substitutes.made(gap, call.result);
+        }
+        self.made_texture(call, descriptor, made)
     }
 
     /// A texture `make` makes at an index of the class `usage` picks, where shaders reach it; an
-    /// ordinary texture of `descriptor` in its place where the runtime answers a typed gap.
+    /// ordinary texture of `descriptor` in its place where the runtime answers a typed gap, but
+    /// where the recording's run refused the make (`made_texture`).
     fn texture_or_substitute(
         &mut self,
         call: &Call,
@@ -2291,23 +2531,10 @@ impl NewRuntime {
         descriptor: &rt::TextureDescriptor,
         make: impl Fn(Option<u32>) -> Result<rt::Texture, rt::Error>,
     ) -> Result<Option<(Object, Made)>, PlayError> {
-        let gap = std::cell::Cell::new(None);
-        let noted = |index| {
-            let made = make(index);
-            gap.set(match &made {
-                Err(rt::Error::Unsupported(answered)) => Some(*answered),
-                _ => None,
-            });
-            made
-        };
-        let made = match texture_class(descriptor.pixel_format, usage) {
-            Some(class) => self.place(call, class, None, |index| noted(Some(index))),
-            None => noted(None).map_err(failed(call)),
-        };
-        match (made, gap.get()) {
-            (Ok(texture), _) => unaddressed(Object::Texture(texture)),
-            (Err(_), Some(answered)) => self.substitute(call, descriptor, answered),
-            (Err(error), None) => Err(error),
+        let class = texture_class(descriptor.pixel_format, usage);
+        match self.placed(call, class, false, make)? {
+            Err(gap) if call.result != 0 => self.substitute(call, descriptor, gap),
+            made => self.made_texture(call, descriptor, made),
         }
     }
 
@@ -2385,8 +2612,8 @@ impl NewRuntime {
             "newTextureWithDescriptor:offset:" => {
                 let descriptor = self.texture_descriptor(call, 0)?;
                 let heap = Some((range, uint(call, 1)?));
-                let texture = self.new_texture(call, &descriptor, heap, false)?;
-                unaddressed(Object::Texture(texture))
+                let made = self.new_texture(call, &descriptor, heap, false)?;
+                self.made_texture(call, &descriptor, made)
             }
             _ => Err(refuse(call, "not played on a heap")),
         }
@@ -2501,19 +2728,22 @@ impl NewRuntime {
                 // (`tiled`); one of one level is the texture over the buffer the first form
                 // makes.
                 if call.selector.starts_with("newTiled") && descriptor.mipmap_level_count > 1 {
-                    return self.tiled_texture(call, buffer, &descriptor);
+                    let made = self.tiled_texture(call, buffer, &descriptor)?;
+                    self.seconds.over(call.receiver, call.result);
+                    return Ok(made);
                 }
-                // The linear form of a 2D texture is the public one; Metal lays out the slices
-                // of the array it also makes itself, which the runtime takes no form of.
-                let linear = call.selector.starts_with("newLinear");
-                if linear && descriptor.texture_type != rt::TextureType::Type2D {
-                    return Err(refuse(call, "a linear texture of a type other than 2D"));
-                }
+                // The linear form of a 2D texture is the public one. Of another type (an array,
+                // whose slices Metal lays out itself) the runtime answers the typed gap of a
+                // texture over a buffer other than 2D: an ordinary texture in its place, counted,
+                // or nothing where the recording's run refused it (`texture_or_substitute`).
                 let (offset, bytes_per_row) = (uint(call, 1)?, uint(call, 2)?);
                 let make = |index| buffer.new_texture(&descriptor, index, offset, bytes_per_row);
                 let (gaps, copied) = (self.substitutes.gaps, self.copied_over());
                 let made = self.texture_or_substitute(call, descriptor.usage, &descriptor, make)?;
-                if self.substitutes.gaps == gaps {
+                let texture = matches!(made, Some((Object::Texture(_), _)));
+                if texture && self.substitutes.gaps == gaps {
+                    // An encoder that names it names the buffer's second copy (`second`).
+                    self.seconds.over(call.receiver, call.result);
                     let in_image = self.copied_over() > copied;
                     self.textures_over[usize::from(in_image)] += 1;
                     if in_image {
@@ -2697,7 +2927,7 @@ impl Backend for NewRuntime {
             self.outside.remove(&call.receiver);
             self.queue_of.remove(&call.receiver);
             // A second copy's CPU copy: the commits so far copied from it.
-            if let Some(place) = self.seconds.remove(call.receiver) {
+            for place in self.seconds.remove(call.receiver) {
                 self.places.give(place, self.commits, Vec::new());
             }
             // An aside: the commits so far and the command buffers that named its buffer copied
@@ -2744,6 +2974,9 @@ impl Backend for NewRuntime {
                 Some(Object::CommandBuffer(_)) => {
                     self.guest_ram_released(call.receiver);
                     self.indices.ended(call.receiver);
+                    for place in self.seconds.ended(call.receiver) {
+                        self.places.give(place, self.commits, Vec::new());
+                    }
                     if self.users.remove(&call.receiver).is_some() {
                         self.places.ended(call.receiver, self.commits);
                     }
@@ -2789,6 +3022,8 @@ impl Backend for NewRuntime {
             let mut named = Vec::new();
             objects_named(&call.args, &mut named);
             self.indices.named(command_buffer, &named);
+            // The second copies it names, for its commit to take their ranges (`second`).
+            self.seconds.used(command_buffer, &named);
             // The buffers with a place, or a device copy's or an aside's (two copies).
             named.retain(|id| match self.objects.get(id) {
                 Some(Object::Buffer(_, place)) => place.is_some() || self.asides.has_two(*id),
@@ -2797,6 +3032,18 @@ impl Backend for NewRuntime {
             if !named.is_empty() {
                 self.users.entry(command_buffer).or_default().extend(named);
             }
+        }
+        if &*call.selector == "renderCommandEncoderWithDescriptor:" {
+            // A pass's encoder names its attachments' and resolve textures and its visibility
+            // result buffer (`second`).
+            let pass = call.args.first().and_then(Value::as_object);
+            if let Some(Object::Pass(pass)) = pass.and_then(|id| self.objects.get(&id)) {
+                let named: Vec<u64> = pass.named().collect();
+                self.seconds.used(call.receiver, &named);
+            }
+        } else if call.selector.starts_with("newTextureView") {
+            // A view of a texture over a second copy's buffer names that buffer (`second`).
+            self.seconds.over(call.receiver, call.result);
         }
         if call.receiver != 0 && self.skipped(call.receiver) {
             // A call on a skipped object; what it makes is skipped too, not attempted.
@@ -2911,11 +3158,14 @@ impl Backend for NewRuntime {
         let Some((object, made)) = made else {
             return Ok(Made::default());
         };
+        // A make the recording's run refused (its result 0: the program got nil, and no later
+        // call names it) that the play made: dropped at once, its index free again, and counted.
         if call.result == 0 {
-            return Err(PlayError::Invalid(format!(
-                "{} makes no object",
-                call.selector
-            )));
+            drop(object);
+            self.indices.forget(0);
+            let selector = call.selector.to_string();
+            Skips::note(&mut self.skips.made_dropped, selector, self.at);
+            return Ok(Made::default());
         }
         self.surface_made(call, &object);
         self.exported.made(call);
@@ -3161,7 +3411,14 @@ impl Backend for NewRuntime {
         match self.objects.get(&object)? {
             Object::Texture(texture) => {
                 let descriptor = texture.descriptor();
-                let word = TextureWord::of(descriptor.pixel_format, descriptor.swizzle);
+                let word = match descriptor.texture_type {
+                    rt::TextureType::TextureBuffer => TextureWord::of_texture_buffer(
+                        descriptor.pixel_format,
+                        descriptor.width,
+                        descriptor.usage,
+                    ),
+                    _ => TextureWord::of(descriptor.pixel_format, descriptor.swizzle),
+                };
                 word.map(|word| word.0)
             }
             Object::Sampler(sampler) => Some(SamplerWord::of(sampler.descriptor()).0),
@@ -3177,6 +3434,11 @@ impl Backend for NewRuntime {
             ("pushes", metrics.pushes),
             ("pushes_held", metrics.pushes_held),
             ("passes", metrics.passes),
+            ("indirect_executions", metrics.indirect_executions),
+            (
+                "indirect_execution_commands",
+                metrics.indirect_execution_commands,
+            ),
             ("barriers", metrics.barriers),
             ("pass_start_barriers", metrics.pass_start_barriers),
             ("pass_home_barriers", metrics.pass_home_barriers),
@@ -3221,6 +3483,12 @@ impl Backend for NewRuntime {
             ("other_barriers", metrics.other_barriers),
             ("bytes_copied", metrics.bytes_copied),
             ("heap_moves", metrics.heap_moves),
+            ("stencil_bit_draws", metrics.stencil_bit_draws),
+            ("sample_copies", metrics.sample_copies),
+            (
+                "sample_interpolating_states",
+                metrics.sample_interpolating_states,
+            ),
             ("over_copies", metrics.over_copies),
             ("over_copy_bytes", metrics.over_copy_bytes),
             ("over_copies_imported", metrics.over_copies_imported),
@@ -3232,6 +3500,14 @@ impl Backend for NewRuntime {
             (
                 "over_copy_bytes_host_memory",
                 metrics.over_copy_bytes_host_memory,
+            ),
+            (
+                "over_copies_host_memory_restore",
+                metrics.over_copies_host_memory_restore,
+            ),
+            (
+                "over_copy_bytes_host_memory_restore",
+                metrics.over_copy_bytes_host_memory_restore,
             ),
             ("over_copies_dma_buf", metrics.over_copies_dma_buf),
             ("over_copy_bytes_dma_buf", metrics.over_copy_bytes_dma_buf),
@@ -3255,6 +3531,11 @@ impl Backend for NewRuntime {
             (
                 "over_copy_bytes_linear_features",
                 metrics.over_copy_bytes_linear_features,
+            ),
+            ("over_copies_view_storage", metrics.over_copies_view_storage),
+            (
+                "over_copy_bytes_view_storage",
+                metrics.over_copy_bytes_view_storage,
             ),
             ("over_copies_pitch", metrics.over_copies_pitch),
             ("over_copy_bytes_pitch", metrics.over_copy_bytes_pitch),
@@ -3280,6 +3561,11 @@ impl Backend for NewRuntime {
             ),
             ("attachment_loop_reads", metrics.attachment_loop_reads),
             (
+                "attachment_in_place_reads",
+                metrics.attachment_in_place_reads,
+            ),
+            ("in_pass_barriers", metrics.in_pass_barriers),
+            (
                 "unslotted_attachment_reads",
                 metrics.unslotted_attachment_reads,
             ),
@@ -3291,6 +3577,10 @@ impl Backend for NewRuntime {
             ("texture_clear_bytes", metrics.texture_clear_bytes),
             ("texture_clear_barriers", metrics.texture_clear_barriers),
             ("pipelines_created", metrics.pipelines_created),
+            ("pipeline_creation_nanos", metrics.pipeline_creation_nanos),
+            ("word_contents", metrics.word_contents),
+            ("word_pipelines_created", metrics.word_pipelines_created),
+            ("word_pipeline_nanos", metrics.word_pipeline_nanos),
             ("first_use_waits", metrics.first_use_waits),
             ("first_use_wait_nanos", metrics.first_use_wait_nanos),
             ("first_use_variant_waits", metrics.first_use_variant_waits),
@@ -3300,6 +3590,11 @@ impl Backend for NewRuntime {
             ),
             ("made_ahead_variants", metrics.made_ahead_variants),
             ("made_ahead_variant_nanos", metrics.made_ahead_variant_nanos),
+            ("translations_at_encode", metrics.translations_at_encode),
+            ("chroma_contents", metrics.chroma_contents),
+            ("chroma_launches", metrics.chroma_launches),
+            ("two_plane_contents", metrics.two_plane_contents),
+            ("two_plane_launches", metrics.two_plane_launches),
             (
                 "first_use_unfinished_waits",
                 metrics.first_use_unfinished_waits,
@@ -3394,11 +3689,24 @@ impl Backend for NewRuntime {
             ("sparse_binds", metrics.sparse_binds),
             ("surfaces_in_place", metrics.surfaces_in_place),
             ("surfaces_copied", metrics.surfaces_copied),
+            (
+                "textures_in_place_over_imports",
+                metrics.textures_in_place_over_imports,
+            ),
             ("surface_waits", metrics.surface_waits),
             ("skipped_encoders", self.skips.encoders),
             ("skipped_objects", self.skips.objects),
             ("skipped_render_states", self.skips.render_state_count()),
             ("skipped_compute_states", self.skips.compute_state_count()),
+            ("skipped_textures", Skips::count(&self.skips.textures)),
+            (
+                "textures_refused_as_recorded",
+                Skips::count(&self.skips.textures_refused),
+            ),
+            (
+                "textures_dropped_where_recorded_refused",
+                Skips::count(&self.skips.textures_dropped),
+            ),
             ("skipped_dispatches", self.skips.dispatches),
             ("skipped_draws", self.skips.draws),
             ("skipped_render_commands", self.skips.render_command_count()),
@@ -3449,12 +3757,37 @@ impl Backend for NewRuntime {
             ("buffers", gauges.buffers),
             ("textures", gauges.textures),
             ("textures_copied_over", gauges.textures_copied_over),
+            ("samplers", gauges.samplers),
+            ("lod_clamp_variants", gauges.lod_clamp_variants),
+            ("level_elements", gauges.level_elements),
             ("pipelines", gauges.pipelines),
             ("kernels", gauges.kernels),
+            ("kernel_variants", gauges.kernel_variants),
+            ("word_pipelines", gauges.word_pipelines),
+            ("word_texture_buffers", gauges.word_texture_buffers),
+            ("chroma_textures", gauges.chroma_textures),
+            ("kernel_entries", gauges.kernel_entries),
+            ("render_contents", gauges.render_contents),
+            ("attachment_views", gauges.attachment_views),
             ("command_buffers", gauges.command_buffers),
+            ("descriptor_slots", gauges.descriptor_slots),
             ("events", gauges.events),
+            ("device_samplers", gauges.device_samplers),
+            ("shadows", gauges.shadows),
+            ("resolve_images", gauges.resolve_images),
+            ("plane_stand_ins", gauges.plane_stand_ins),
             ("timestamp_pools", gauges.timestamp_pools),
             ("occlusion_pools", gauges.occlusion_pools),
+            ("buffer_set_pools", gauges.buffer_set_pools),
+            ("second_plane_sets", gauges.second_plane_sets),
+            ("render_passes", gauges.render_passes),
+            ("framebuffers", gauges.framebuffers),
+            ("input_set_pools", gauges.input_set_pools),
+            ("surface_buffers", gauges.surface_buffers),
+            ("indirect_command_buffers", gauges.indirect_command_buffers),
+            ("releases_waiting", gauges.releases_waiting),
+            ("handles_out", gauges.handles_out),
+            ("pipeline_cache_bytes", gauges.pipeline_cache_bytes),
             ("spilled_bytes", gauges.spilled_bytes),
             ("managed_spilled_bytes", gauges.managed_spilled_bytes),
             ("shared_allocation_bytes", gauges.shared_allocation_bytes),
@@ -3485,6 +3818,29 @@ impl Backend for NewRuntime {
         ])
     }
 
+    /// The gauges once the runtime's own threads have freed what the frame's work held: what the
+    /// program released goes on the block-maker and reaper threads once the work committed before
+    /// the release retired, after the waits that end the frame. Read every `SETTLE_STEP` until no
+    /// release waits and two reads in a row agree on every gauge the matrix's records carry
+    /// ([`HELD`]), for at most `SETTLE_LIMIT`, past which the last read stands. With them, the
+    /// play's own objects of each of those kinds (`play_holds`).
+    fn settled_live(&mut self) -> Counters {
+        let deadline = std::time::Instant::now() + SETTLE_LIMIT;
+        let mut live = self.live();
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(SETTLE_STEP);
+            let next = self.live();
+            let still = (HELD.iter()).all(|&(gauge, _)| live.get(gauge) == next.get(gauge));
+            let waiting = next.get("releases_waiting").copied().unwrap_or(0);
+            live = next;
+            if still && waiting == 0 {
+                break;
+            }
+        }
+        live.extend((HELD.iter().map(|&(_, held)| held)).zip(self.play_holds()));
+        live
+    }
+
     /// A `pipeline I wall_nanos=N kernel=new|again` line for each compute pipeline state made, in
     /// order: its making's wall time, and whether its kernel was new to the play. Where the makes
     /// were written or pooled (`with_states`), the `states` line after the pool made every state
@@ -3500,6 +3856,8 @@ impl Backend for NewRuntime {
         let metrics = self.device.counters().metrics();
         let longest = metrics.commit_lock_wait_max_nanos;
         lines.push(format!("commit lock wait longest {longest} ns"));
+        let longest = metrics.translation_at_encode_max_nanos;
+        lines.push(format!("translation at encode longest {longest} ns"));
         if let Some(loss) = self.device.loss() {
             let live: Vec<faulted::Span> = (self.objects.iter())
                 .filter_map(|(&object, held)| match held {
@@ -3549,6 +3907,19 @@ impl Backend for NewRuntime {
             ));
         }
         lines.extend(self.skips.not_attempted_lines());
+        lines.extend(self.skips.texture_lines());
+        for (selector, (count, frame, at)) in &self.skips.made_dropped {
+            lines.push(format!(
+                "made where the recording's run refused them, dropped {selector} {count}, the \
+                 first at frame {frame}, call {at}"
+            ));
+        }
+        for (selector, (count, frame, at)) in &self.skips.unmade_refused {
+            lines.push(format!(
+                "not made, as the recording's run refused them, {selector} {count}, the first at \
+                 frame {frame}, call {at}"
+            ));
+        }
         for (gap, (count, frame, at)) in &self.skips.render_commands {
             lines.push(format!(
                 "skipped render commands {gap} {count}, the first at frame {frame}, call {at}"

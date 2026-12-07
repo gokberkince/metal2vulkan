@@ -61,7 +61,8 @@
 //!
 //! **Mesh pipelines.** `Device::compile_mesh_pipeline` compiles a [`MeshPipelineDescriptor`]
 //! into a [`RenderPipeline`] whose stages are its object (`TASK_EXT`), mesh (`MESH_EXT`) and
-//! fragment stages, with no vertex input; its fragment function reads the mesh function's primitive
+//! fragment stages, with no vertex input, a pipeline without an object function drawing through a
+//! task stage link adds (`link::mesh::Launcher`); its fragment function reads the mesh function's primitive
 //! outputs per primitive (`LoweringInputs::primitive_varyings`). It draws mesh draws
 //! (`DrawCall::MeshThreadgroups` and its siblings), each with the specialization of its mesh
 //! threadgroup's size.
@@ -82,6 +83,7 @@ pub(crate) mod artifact;
 pub(crate) mod color_writes;
 pub(crate) mod compile;
 pub(crate) mod descriptor;
+pub(crate) mod extended_blend;
 pub(crate) mod facts;
 pub(crate) mod graphics;
 mod indirect_draws;
@@ -101,13 +103,12 @@ pub(crate) mod table;
 // Test support for the crate's tests.
 #[cfg(test)]
 pub(crate) mod testing;
-pub(crate) mod tile_map;
 pub(crate) mod vertex;
 
 pub use artifact::{
     ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
-    RenderPipeline, RuntimeDependency, SpecClause, SpecConstant, SpecTest, SpecializationLayout,
-    SpecializedNote, StageModule, StrategyCensus, StrategyUse,
+    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
+    StrategyCensus, StrategyUse,
 };
 pub use descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
@@ -117,25 +118,31 @@ pub use descriptor::{
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 pub use graphics::{
-    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, InputAttachmentUse,
-    LineBandState, TessellationState,
+    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
+    TessellationState,
 };
 pub use indirect_draws::IndirectDrawLayout;
 pub use interface::{
-    AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, LevelReads,
-    NumberedSampler, PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement,
-    SampledLevels, SamplerArray, SamplerLevels, SamplerSlot, SlotInterface, TextureAccess,
-    TextureSlot, ThreadgroupArgument, Window,
+    AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler,
+    PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot,
+    SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
 };
 pub use layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
-pub use link::{heap_sampler_capacity, heap_unused_while_pending};
-pub use lower_inputs::{
-    AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, FactorLane, KernelVariant,
-    LoweringInputs, StorageImageChoice, StorageImageClass, VertexFetch, VertexFetchProjection,
+pub use link::{
+    heap_sampler_capacity, heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET,
+    IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, SECOND_PLANE_SET,
 };
-pub use own::{own_kernel, ExecutionCounts, OwnKernel};
+pub use lower_inputs::{
+    AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,
+    ExtendedUnormColor, FactorLane, KernelVariant, LoweringInputs, StorageImageChoice,
+    StorageImageClass, VertexFetch, VertexFetchProjection,
+};
+pub use own::{
+    own_draw, own_kernel, ExecutionCounts, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes,
+    SampleWrite,
+};
 pub use table::FunctionHandle;
 // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts and their
 // mechanisms, and the link symbols artifacts, layouts, and plans name.
@@ -164,6 +171,7 @@ pub use sym::{
     AccelerationStructureLevel, AirUserKey, Axis, CombinedSampler, HandleClass, ImageAccess,
     ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot, SampledType, SamplerRef,
     SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, SyntheticBinding, VaryingKey,
+    SEQ_CST_FENCE_WORD,
 };
 pub use vertex::{PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride};
 

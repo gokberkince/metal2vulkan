@@ -1,3 +1,4 @@
+pub mod bicubic_texels;
 pub mod buffer_slots;
 pub mod depth_range;
 pub mod depth_stencil;
@@ -8,7 +9,6 @@ pub mod out_of_bounds;
 pub mod rate_map;
 pub mod render_target_array;
 pub mod sample_rate;
-pub mod seq_cst_fence;
 pub mod sparse;
 pub mod stage_inputs;
 pub mod tessellation;
@@ -689,28 +689,24 @@ pub fn unsupported_reflection_requirements(
 /// ([`indirect_command_requirement`]).
 ///
 /// The engine's candidate: the families of the reflected interface it does not run
-/// ([`engine_source_requirements`]), and rasterization-rate map data the literal cannot place
+/// ([`engine_source_requirements`]), an object or mesh function's threadgroup memory argument,
+/// whose state the runtime refuses ([`mesh::mesh_threadgroup_memory_requirement`]), and
+/// rasterization-rate map data the literal cannot place
 /// ([`rate_map::rate_map_placement_requirement`]).
 ///
 /// The Metal oracle: a compute kernel that samples with a `min_lod_clamp`, whose pipeline Apple's
 /// compiler cannot build ([`min_lod_clamp::kernel_min_lod_clamp_requirement`]).
-///
-/// The engine's candidate again: a sequentially consistent fence, which the runtime refuses
-/// ([`seq_cst_fence::seq_cst_fence_requirement`]).
 pub fn unsupported_source_requirements(
     source_ll: &str,
     reflection: &ShaderInterface,
 ) -> BTreeSet<ToolingRequirement> {
     let mut requirements = unsupported_reflection_requirements(reflection);
     requirements.extend(engine_source_requirements(reflection));
-    requirements.extend(mesh::mesh_pipeline_requirement(reflection));
+    requirements.extend(mesh::mesh_threadgroup_memory_requirement(reflection));
     requirements.extend(rate_map::rate_map_placement_requirement(
         source_ll, reflection,
     ));
     requirements.extend(min_lod_clamp::kernel_min_lod_clamp_requirement(
-        source_ll, reflection,
-    ));
-    requirements.extend(seq_cst_fence::seq_cst_fence_requirement(
         source_ll, reflection,
     ));
     let calls = air_call_counts(source_ll);
@@ -745,8 +741,8 @@ pub fn unsupported_source_requirements(
 /// checker does not require one), a linked intersection function (the case's acceleration
 /// structures are opaque triangles, which call none), a vertex case's depth/stencil attachment or
 /// a rasterization-disabled vertex case's render targets, and the families the runtime builds no
-/// call for: a kernel's function table, imageblock, acceleration structure or stage inputs, and a
-/// fragment function's imageblock among them.
+/// call for: a kernel's function table, imageblock, acceleration structure or stage input of a
+/// dynamic stride, and a fragment function's imageblock among them.
 pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<ToolingRequirement> {
     let render = matches!(
         reflection.stage,
@@ -794,15 +790,17 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
 
 /// The families of an authored case's own literals that an executor does not run: what the new
 /// engine's candidate refuses before it maps a case. The source's families are
-/// [`engine_source_requirements`]'s and an object function's threadgroup memory
-/// ([`mesh::mesh_requirements`]); each of them a case authors is also named here, so a case that
-/// was checked against an older reflection is refused all the same. A depth outside `[0, 1]` the
+/// [`engine_source_requirements`]'s, each of which a case authors is also named here, so a case
+/// that was checked against an older reflection is refused all the same; and an object or mesh
+/// function's threadgroup memory argument ([`mesh::mesh_threadgroup_memory_requirement`]), which
+/// the source's reflection alone raises, so the authored compile census, which sets that one
+/// aside, still maps the case (`engine::prepare_compile`). A depth outside `[0, 1]` the
 /// case gives a depth image is the runtime's limit on every device
 /// ([`depth_range::depth_range_requirement`]), and so are an indexed draw past its index buffer
 /// (its out-of-bounds target, [`ToolingRequirement::IndexBufferPastEnd`]) and a depth/stencil
 /// attachment of both aspects ([`ToolingRequirement::SeparateDepthStencil`]). So are the families
-/// the runtime builds no call for, or refuses at creation on every device: a kernel's explicit
-/// imageblock, acceleration structure or stage inputs, a sparse texture, a
+/// the runtime builds no call for, or refuses at creation on every device: a kernel's implicit
+/// imageblock, acceleration structure or stage input of a dynamic stride, a sparse texture, a
 /// fragment function's imageblock, a rasterization-rate map, a vertex buffer's dynamic stride, an indirect command buffer of any form but kernel-encoded indexed
 /// draws that inherit the pipeline state and bind their own buffers (its compute commands, its
 /// other draw types, its other inheritance, or a command the host encodes), and a pipeline state
@@ -895,12 +893,11 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
         ),
         (
             kernel
-                && (!case.kernel_stage_inputs.is_empty()
-                    || case
-                        .dispatch
-                        .as_ref()
-                        .is_some_and(|dispatch| dispatch.stage_in_region.is_some())),
-            ToolingRequirement::KernelStageInput,
+                && case
+                    .kernel_stage_inputs
+                    .iter()
+                    .any(|input| input.dynamic_stride),
+            ToolingRequirement::DynamicStageInStride,
         ),
         (
             case.render_pass_rate_map.is_some()
@@ -978,8 +975,10 @@ const INDEXED_DRAWS_ALONE: RenderDraws = RenderDraws {
 
 /// Every requirement of `case` against its source: what the source's structure raises
 /// ([`unsupported_source_requirements`]), what its mesh draw needs ([`mesh::mesh_requirements`]),
-/// what its stage's observation needs ([`unsupported_observation_requirements`]), and the families
-/// of the case's own literals ([`case_requirements`]). The checker computes it once per checked
+/// what its stage's observation needs ([`unsupported_observation_requirements`]), the families
+/// of the case's own literals ([`case_requirements`]), and a format the case binds at a slot its
+/// function samples through a bicubic sampler that the runtime has no bicubic treatment for
+/// ([`bicubic_texels::bicubic_texels_requirement`]). The checker computes it once per checked
 /// shader; each executor refuses the ones that stop it.
 pub fn checked_requirements(
     case: &AuthoredCase,
@@ -996,6 +995,9 @@ pub fn checked_requirements(
         case.stage, source_ll, reflection,
     ));
     requirements.extend(case_requirements(case));
+    requirements.extend(bicubic_texels::bicubic_texels_requirement(
+        case, source_ll, reflection,
+    ));
     requirements
 }
 
@@ -1630,7 +1632,7 @@ mod tests {
         }
     }
 
-    fn case() -> AuthoredCase {
+    pub(super) fn case() -> AuthoredCase {
         AuthoredCase {
             air_sha256: "11".repeat(32),
             case_id: "22".repeat(32),
@@ -3021,7 +3023,8 @@ entry:
         let mut mesh = arrays.clone();
         mesh.stage = Stage::Mesh;
         only(&mesh, ToolingRequirement::RenderDeviceBufferArray);
-        // An object case's threadgroup memory, which both executors set.
+        // An object case's threadgroup memory is no family of the case's literals: its function's
+        // reflection raises the runtime's refusal of it (`mesh_threadgroup_memory`).
         let mut object = kernel.clone();
         object.threadgroup_memory = vec![crate::case::ThreadgroupMemoryResource {
             binding: 0,
@@ -3083,7 +3086,7 @@ entry:
         }
         only(&aspects, ToolingRequirement::SeparateDepthStencil);
         // What the runtime builds no call for, or refuses at creation: a sparse texture, a
-        // kernel's stage inputs or stage-in region, a vertex buffer's dynamic stride, a fragment
+        // kernel's stage input of a dynamic stride, a vertex buffer's dynamic stride, a fragment
         // function's imageblock and a rasterization-rate map. A bound texture buffer it makes.
         let texture = |texture_type| TextureResource {
             binding: 0,
@@ -3116,10 +3119,13 @@ entry:
             dynamic_stride,
             bytes_b64: "AAAAAA==".into(),
         };
+        // The engine candidate runs a kernel's stage inputs and its stage-in region through the
+        // runtime; only a layout of a dynamic stride stops it (the runtime's `Gap::StageIn` of
+        // `DynamicStride`).
         let mut staged = kernel.clone();
         staged.kernel_stage_inputs = vec![input(false)];
-        only(&staged, ToolingRequirement::KernelStageInput);
-        let mut region = kernel.clone();
+        assert!(case_requirements(&staged).is_empty());
+        let mut region = staged.clone();
         region.dispatch = Some(Dispatch {
             grid: [1, 1, 1],
             threads_per_threadgroup: [1, 1, 1],
@@ -3128,7 +3134,10 @@ entry:
                 size: [1, 1, 1],
             }),
         });
-        only(&region, ToolingRequirement::KernelStageInput);
+        assert!(case_requirements(&region).is_empty());
+        let mut dynamic = kernel.clone();
+        dynamic.kernel_stage_inputs = vec![input(true)];
+        only(&dynamic, ToolingRequirement::DynamicStageInStride);
         let mut fetched = kernel.clone();
         fetched.stage = Stage::Vertex;
         fetched.vertex_observation = Some(VertexObservation::Position);
@@ -3335,17 +3344,21 @@ entry:
             )
         );
 
-        // A mesh render pipeline's case stays Metal-qualified: the checker takes it, and the
-        // candidate refuses it. Beside a requirement that stops the candidate outright, only that
-        // one is named.
-        assert_eq!(evidence_gap(&set(&[R::MeshRenderPipeline])), None);
+        // A case of an object or mesh function with threadgroup memory stays Metal-qualified:
+        // the checker takes it, and the candidate refuses it. Beside a requirement that stops the
+        // candidate outright, only that one is named.
+        assert_eq!(evidence_gap(&set(&[R::MeshThreadgroupMemory])), None);
         assert_eq!(
-            evidence_gap(&set(&[R::MeshRenderPipeline, R::RenderDeviceBufferArray])).as_deref(),
+            evidence_gap(&set(&[
+                R::MeshThreadgroupMemory,
+                R::RenderDeviceBufferArray
+            ]))
+            .as_deref(),
             Some("engine_candidate: render_device_buffer_array (the candidate is stopped)")
         );
         assert_eq!(
-            require_executor(&set(&[R::MeshRenderPipeline]), Executor::EngineCandidate),
-            Err(set(&[R::MeshRenderPipeline]))
+            require_executor(&set(&[R::MeshThreadgroupMemory]), Executor::EngineCandidate),
+            Err(set(&[R::MeshThreadgroupMemory]))
         );
 
         let requirements = set(&[R::RenderDeviceBufferArray]);

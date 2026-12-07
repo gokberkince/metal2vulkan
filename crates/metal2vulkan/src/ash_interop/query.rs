@@ -1198,14 +1198,12 @@ fn limits(l: &avk::PhysicalDeviceLimits, p: &PropertyChain, chained: &Properties
         max_per_stage_descriptor_storage_buffers: l.max_per_stage_descriptor_storage_buffers,
         max_per_stage_descriptor_sampled_images: l.max_per_stage_descriptor_sampled_images,
         max_per_stage_descriptor_storage_images: l.max_per_stage_descriptor_storage_images,
-        max_per_stage_descriptor_input_attachments: l.max_per_stage_descriptor_input_attachments,
         max_per_stage_resources: l.max_per_stage_resources,
         max_descriptor_set_samplers: l.max_descriptor_set_samplers,
         max_descriptor_set_uniform_buffers: l.max_descriptor_set_uniform_buffers,
         max_descriptor_set_storage_buffers: l.max_descriptor_set_storage_buffers,
         max_descriptor_set_sampled_images: l.max_descriptor_set_sampled_images,
         max_descriptor_set_storage_images: l.max_descriptor_set_storage_images,
-        max_descriptor_set_input_attachments: l.max_descriptor_set_input_attachments,
         max_descriptor_set_update_after_bind_samplers: v12
             .max_descriptor_set_update_after_bind_samplers,
         max_descriptor_set_update_after_bind_sampled_images: v12
@@ -1219,6 +1217,8 @@ fn limits(l: &avk::PhysicalDeviceLimits, p: &PropertyChain, chained: &Properties
         max_per_stage_descriptor_update_after_bind_storage_images: v12
             .max_per_stage_descriptor_update_after_bind_storage_images,
         max_per_stage_update_after_bind_resources: v12.max_per_stage_update_after_bind_resources,
+        max_update_after_bind_descriptors_in_all_pools: v12
+            .max_update_after_bind_descriptors_in_all_pools,
         max_storage_buffer_range: l.max_storage_buffer_range,
         max_uniform_buffer_range: l.max_uniform_buffer_range,
         min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,

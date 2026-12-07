@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 
 use crate::air::container;
 use crate::budget::{Budget, Meter};
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::library::{Library, LibraryType};
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{
@@ -75,7 +75,7 @@ fn device() -> Device {
         .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
     let text = std::fs::read_to_string(path).expect("profile");
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device")
+    Device::from_queries(desc).expect("device")
 }
 
 fn fixture(name: &str) -> Option<Vec<u8>> {
@@ -379,14 +379,8 @@ fn a_partition_check_and_the_kernels_compile_order_its_entry_once() {
         let entries = StageEntries::new();
         let inputs = LowerInputs::new();
         let mut meter = Meter::new(&Budget::standard());
-        kernel_observes_partition(
-            fd,
-            device.profile(),
-            InputsFrom::Given(&inputs),
-            &entries,
-            &mut meter,
-        )
-        .expect("the partition check");
+        kernel_observes_partition(fd, InputsFrom::Given(&inputs), &entries, &mut meter)
+            .expect("the partition check");
         assert_eq!(
             entries.orders(),
             (1, 0),

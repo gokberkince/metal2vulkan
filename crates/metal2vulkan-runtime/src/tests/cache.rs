@@ -13,7 +13,7 @@
 
 use crate::cache::{
     blob_name, checksum, frame, prune_blobs, read_record, record_bytes, unframe, usable_header,
-    Caches, Lowerings, Pending, State, Store, Versions, BLOBS_KEPT, RECORD_LEN,
+    Caches, Lowerings, Pending, State, Store, Versions, BLOBS_KEPT, RECORD_LEN, REFUSALS,
 };
 use crate::counters::Counters;
 use std::fs;
@@ -82,6 +82,7 @@ fn record_of(n: u32) -> (String, Vec<u8>) {
     let lowerings = Lowerings {
         vertex: Some(digest(n + 1_000)),
         fragment: Some(digest(n + 2_000)),
+        bare: None,
     };
     (
         Caches::record_file(&digest(n)),
@@ -179,6 +180,7 @@ fn a_record_reads_only_as_its_own_content_s() {
     let lowerings = Lowerings {
         vertex: Some(digest(8)),
         fragment: None,
+        bare: Some(digest(10)),
     };
     let bytes = record_bytes(&content, &lowerings);
     assert_eq!(bytes.len(), RECORD_LEN);
@@ -207,6 +209,7 @@ fn a_record_reads_only_as_its_own_content_s() {
         Some(Lowerings {
             vertex: Some(digest(8)),
             fragment: Some([0; 32]),
+            bare: Some(digest(10)),
         }),
         "the fragment's tag at 81"
     );
@@ -754,6 +757,35 @@ fn a_torn_file_is_a_miss_and_is_removed() {
     assert!(!store.holds(&name(2), b"refused"));
     assert!(store.holds(&name(2), b"lowered"));
     assert!(store.generation(1).join(name(2)).exists());
+}
+
+/// A refusal of a partial-threadgroups variant is read back from its translation file in one
+/// lookup, whichever marker it holds: one file opened in young, read once. A key with no file
+/// tries each generation once, and a lowering of a marker's length is no refusal.
+#[test]
+fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+    let scratch = Scratch::new("store-refused");
+    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
+    let writer = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    let store = caches.store_for_test().expect("a store");
+    let opens = || store.file_opens.load(Relaxed);
+    for (n, &(why, marker)) in (0u8..).zip(REFUSALS.iter()) {
+        let key = [n; 32];
+        assert!(writer.put(&Caches::translation_file(&key), marker));
+        let before = opens();
+        assert_eq!(caches.refused(&key), Some(why));
+        assert_eq!(opens() - before, 1, "{why:?}");
+    }
+    let before = opens();
+    assert_eq!(caches.refused(&[0xee; 32]), None);
+    assert!(
+        opens() - before <= 2,
+        "{} opens for a missing file",
+        opens() - before
+    );
+    let lowering = vec![0x5a; REFUSALS[0].1.len()];
+    assert!(writer.put(&Caches::translation_file(&[0xdd; 32]), &lowering));
+    assert_eq!(caches.refused(&[0xdd; 32]), None);
 }
 
 #[test]
