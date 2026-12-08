@@ -5,8 +5,8 @@
 //! largest value is kept; a value the host sees is one a host wait confirmed, each value a GPU
 //! signal raises confirmed by exactly one wait before the host first sees it, a steady value
 //! asking for no wait and the completion thread waiting on the GPU, not spinning, for a value
-//! still to come; and a shared event's listeners run on one thread, not the posting one, in the
-//! order posted.
+//! still to come, and with no signal pending, on the progress semaphore alone; and a shared
+//! event's listeners run on one thread, not the posting one, in the order posted.
 //!
 //! The GPU signals stay pending while the test reads the values: a [`Busy`] gate submitted ahead
 //! of them holds every later command of the device's one `VkQueue` until the test opens it.
@@ -290,6 +290,32 @@ fn a_value_the_host_sees_is_one_a_host_wait_confirmed() {
         );
         assert_eq!(event.signaled_value(), later, "{name}");
         drop((first, second, busy, queue, event, device));
+    });
+}
+
+/// With work in flight and no signal of a watched event pending, the completion thread waits on
+/// the progress semaphore alone (`complete::HOST_TURN`): Mesa's common runtime waits for any of
+/// several semaphores of its timeline emulation, which lavapipe's are, by waits of timeout 0 until
+/// one is reached, so a wait for the progress and the wake semaphores ran on a CPU for as long as
+/// the GPU worked. A command buffer held in flight behind the [`Busy`] gate: the completion
+/// thread's GPU wait names one value, and the command buffer completes once the gate opens.
+#[test]
+fn work_in_flight_alone_is_waited_for_on_the_progress_semaphore_alone() {
+    each_device("progress_wait_alone", |name, _, device| {
+        let mut arena = Arena::new(&device);
+        let written = arena.buffer();
+        let queue = queue(&device);
+        let busy = Busy::new(&device);
+        let command_buffer = queue.command_buffer().expect("a command buffer");
+        fill(&command_buffer, &written, 3);
+        submitted(name, &device, &command_buffer);
+        within(name, || {
+            (device.core().done.gpu_wait()).is_some_and(|values| values.len() == 1)
+        });
+        busy.open();
+        finished(name, &command_buffer);
+        drop((command_buffer, busy, queue));
+        drop((written, arena, device));
     });
 }
 

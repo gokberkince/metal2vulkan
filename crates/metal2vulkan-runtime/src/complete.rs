@@ -43,6 +43,12 @@ use std::time::{Duration, Instant};
 /// How long [`Done::wait`] waits on the GPU at a time before it checks for a loss.
 const LOSS_POLL: Duration = Duration::from_millis(100);
 
+/// How long the completion thread waits on the progress semaphore alone before it reads its state
+/// again ([`run`]): the longest a change of that state (a command buffer ended with nothing in
+/// flight, a listener a host value reaches, an event newly watched, a loss, a stop) waits for it
+/// there. A completion of the value it waits for ends the wait at once.
+const HOST_TURN: Duration = Duration::from_millis(1);
+
 /// The completion side: what the completion thread has to do, and its two timeline semaphores.
 pub(crate) struct Done {
     state: Mutex<DoneState>,
@@ -50,7 +56,7 @@ pub(crate) struct Done {
     changed: Condvar,
     /// Each batch signals its value when it completes.
     pub(crate) progress: vk::Semaphore,
-    /// The host signals it to wake the completion thread from a GPU wait.
+    /// The host signals it to wake the completion thread from a GPU wait for several semaphores.
     wake: vk::Semaphore,
     /// The highest progress value the completion thread has seen reached, or, at a loss, that
     /// the lost device's idle wait covered.
@@ -90,7 +96,8 @@ enum Waiting {
     /// On the host, for a change of the state.
     Host,
     /// On the GPU; `progress` where it waits for the progress semaphore too, so that more work in
-    /// flight needs no wake.
+    /// flight needs no wake. Where it waits for the progress semaphore alone, a wake meets it at
+    /// its turn's end ([`HOST_TURN`]).
     Gpu { progress: bool },
 }
 
@@ -915,21 +922,35 @@ pub(crate) fn run(core: Arc<Core>) {
                 values.push(value);
             }
         }
+        // Where the progress semaphore is the only GPU value it waits for, the thread waits on it
+        // alone, a turn at a time ([`HOST_TURN`]), and a wake meets it at the turn's end. Mesa's
+        // common runtime waits for any of several semaphores of its timeline emulation, which
+        // lavapipe's are, by waits of timeout 0 over and over until one is reached
+        // (`vk_sync_wait_many`), so a wait for the progress and the wake semaphores ran on a CPU
+        // for as long as the GPU worked; a wait on one semaphore sleeps there.
+        let alone = target.is_some() && semaphores.len() == 1;
         semaphores.push(done.wake);
         values.push(state.woken + 1);
+        let (count, timeout) = match alone {
+            true => (1, nanos(HOST_TURN)),
+            false => (semaphores.len(), u64::MAX),
+        };
         state.waiting = Waiting::Gpu {
             progress: target.is_some(),
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        state.waits_for.clone_from(&values);
+        {
+            state.waits_for.clear();
+            state.waits_for.extend_from_slice(&values[..count]);
+        }
         drop(state);
         let wait = vk::SemaphoreWaitInfo::default()
             .flags(vk::SemaphoreWaitFlags::ANY)
-            .semaphores(&semaphores)
-            .values(&values);
+            .semaphores(&semaphores[..count])
+            .values(&values[..count]);
         // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
         // holds its event or the core lives.
-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+        let result = unsafe { device.wait_semaphores(&wait, timeout) };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         core.counters.event_read(crate::counters::event_step::WAKE);
         state = done.lock();

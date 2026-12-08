@@ -2539,7 +2539,12 @@ made, with no lock, and never rewritten for layouts.
   submissions have completed sends its next command buffer alone. Without a wait or a hint, the lateness is bounded only while the queue has no room,
   and the completion that leaves room sends the group (the measured lateness is under
   "Known gaps"). A command buffer ended while its queue holds a group joins it, and retires in its
-  place; the group goes at once.
+  place; the group goes at once. Where no watched event has a signal pending, the thread waits on
+  the progress semaphore alone, a millisecond at a time: Mesa's common runtime waits for any of
+  several semaphores of its timeline emulation (lavapipe's) by waits of timeout 0 until one is
+  reached, which kept a CPU busy for as long as the GPU worked. A completion ends that wait at
+  once; a change the host makes (a command buffer that ends with nothing in flight, a listener a
+  host value reaches, an event newly watched, a loss) is seen at the millisecond's end.
 - A command buffer's times, its GPU times included, are nanoseconds of one host clock,
   `host_time()`: `CLOCK_MONOTONIC` on Linux and other Unix systems, `CLOCK_MONOTONIC_RAW` on
   macOS and the performance counter on Windows, each the host time domain the device calibrates
